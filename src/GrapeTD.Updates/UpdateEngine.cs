@@ -1,0 +1,1664 @@
+using System.Threading.Channels;
+
+namespace GrapeTD.Updates;
+
+/// <summary>
+/// The account's single update engine. It receives fully decoded typed updates from incoming
+/// messages and RPC results, keeps the live sequence state, reconciles gaps through global and
+/// per-channel differences, and hands typed payloads to bounded subscriptions.
+/// </summary>
+/// <remarks>
+/// <para>
+/// Live state and the consumer-acknowledged checkpoint are different things: only
+/// <see cref="Acknowledge(UpdateCursor)"/> moves the checkpoint, and it is clamped to what the
+/// engine has actually applied. A gap, a decode failure or a subscription overflow therefore can
+/// never advance the persisted checkpoint on its own.
+/// </para>
+/// <para>
+/// Recovery is independent per sequence: the global sequence and each channel progress on their
+/// own, so a channel waiting for an <c>InputChannel</c> does not stop the others. While a sequence
+/// recovers, newer events of that sequence are buffered with a bound; on overflow the buffer is
+/// dropped and the difference is requested again from the current point.
+/// </para>
+/// <para>
+/// The engine itself is schema-free: <see cref="UpdateEvent.Payload"/> is the concrete typed DTO,
+/// so subscribers receive the object the decoder produced. All backend calls are delegated to
+/// <see cref="IUpdateBackend"/>, which owns typed RPC arguments and <c>InputChannel</c> resolution.
+/// </para>
+/// </remarks>
+public sealed class UpdateEngine : IAsyncDisposable
+{
+    private readonly object _gate = new();
+    private readonly UpdateEngineOptions _options;
+    private readonly IUpdateBackend _backend;
+    private readonly PeerStore? _peers;
+    private readonly Dictionary<long, ChannelState> _channels = new();
+    private readonly LinkedList<long> _channelLru = new();
+    private readonly List<UpdateSubscription> _subscriptions = [];
+    private readonly Dictionary<long, Task> _channelRecovery = new();
+    private readonly CancellationTokenSource _dispose = new();
+    private readonly List<UpdateEngineNotice> _pendingNotices = [];
+    private readonly Queue<UpdatesEnvelope> _globalBuffer = new();
+    private readonly Queue<UpdatesEnvelope> _startBuffer = new();
+
+    private GlobalCursors _globalEngine;
+    private GlobalCursors _globalAck;
+    private bool _globalGap;
+    private bool _globalDecodeFailed;
+    private bool _applyingDifference;
+    private bool _differenceInconsistent;
+    private bool _globalBufferOverflow;
+    private int _globalBufferedEvents;
+    private int _startBufferedEvents;
+    private bool _startBufferOverflow;
+    private bool _baselineReady;
+    private bool _starting;
+    private Task? _globalRecovery;
+    private bool _started;
+    private bool _disposed;
+    private bool _hasCheckpoint;
+    private bool _flushingNotices;
+
+    public UpdateEngine(UpdateEngineOptions? options, IUpdateBackend backend, PeerStore? peers = null)
+    {
+        _options = options ?? new UpdateEngineOptions();
+        _backend = backend ?? throw new ArgumentNullException(nameof(backend));
+        _peers = peers;
+        ValidateOptions(_options);
+    }
+
+    /// <summary>Raised for state transitions that are not themselves update payloads.</summary>
+    public event Action<UpdateEngineNotice>? Notice;
+
+    /// <summary>Live, read-only snapshot of the engine.</summary>
+    public UpdateEngineState State
+    {
+        get
+        {
+            lock (_gate)
+                return SnapshotStateLocked();
+        }
+    }
+
+    /// <summary>
+    /// Imports the persisted checkpoint. <c>null</c> means a first login, where the base point
+    /// comes from <c>updates.getState</c>. The acknowledged point becomes the engine point, so a
+    /// restart never resumes from an unconfirmed cursor.
+    /// </summary>
+    public void Restore(UpdateCheckpoint? checkpoint)
+    {
+        lock (_gate)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            if (_started)
+                throw new InvalidOperationException("Restore must run before StartAsync.");
+
+            _globalBuffer.Clear();
+            _globalBufferedEvents = 0;
+            _startBuffer.Clear();
+            _startBufferedEvents = 0;
+            _startBufferOverflow = false;
+            _baselineReady = false;
+            _starting = false;
+            _globalGap = false;
+            _globalDecodeFailed = false;
+            _globalBufferOverflow = false;
+            _channels.Clear();
+            _channelLru.Clear();
+
+            if (checkpoint is null)
+            {
+                _hasCheckpoint = false;
+                _globalEngine = GlobalCursors.Empty;
+                _globalAck = GlobalCursors.Empty;
+                return;
+            }
+
+            if (checkpoint.Version != UpdateCheckpoint.CurrentVersion)
+                throw new ArgumentException(
+                    $"Unsupported update checkpoint version {checkpoint.Version}.", nameof(checkpoint));
+
+            _hasCheckpoint = true;
+            _globalEngine = checkpoint.Global;
+            _globalAck = checkpoint.Global;
+            _globalGap = checkpoint.GlobalGap;
+            foreach (var (channelId, pts) in checkpoint.ChannelPts)
+            {
+                bool inGap = checkpoint.ChannelsInGap.Contains(channelId);
+                var channel = new ChannelState(channelId)
+                {
+                    Pts = pts,
+                    AckPts = pts,
+                    Gap = inGap,
+                    EpisodeOpen = inGap,
+                    Broken = checkpoint.BrokenChannels.Contains(channelId),
+                    RequiresReset = checkpoint.ChannelsRequiringReset.Contains(channelId),
+                };
+                AddChannelLocked(channel);
+            }
+            if (checkpoint.Peers.Count != 0)
+                _peers?.Load(checkpoint.Peers);
+        }
+    }
+
+    /// <summary>
+    /// Establishes the starting point: <c>updates.getState</c> on a first login, otherwise a
+    /// difference from the restored checkpoint for every tracked sequence. Returns once the
+    /// initial reconciliation settles. Envelopes accepted before the baseline exists are held and
+    /// applied in arrival order once it does; a failed start leaves the engine unstarted with its
+    /// buffer intact, so the caller may retry.
+    /// </summary>
+    public async Task StartAsync(CancellationToken cancellationToken = default)
+    {
+        lock (_gate)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            if (_started)
+                return;
+            if (_starting)
+                throw new InvalidOperationException("StartAsync is already running.");
+            _starting = true;
+        }
+
+        try
+        {
+            if (!_hasCheckpoint)
+            {
+                // The baseline is the only thing this path needs; a failure leaves the engine
+                // unstarted so the caller can retry, and pre-start events stay buffered.
+                var state = await _backend.GetStateAsync(cancellationToken).ConfigureAwait(false);
+                lock (_gate)
+                {
+                    _globalEngine = state;
+                    _globalAck = state;
+                    _globalGap = false;
+                }
+            }
+            else
+            {
+                lock (_gate)
+                {
+                    // Any restart reconciles from the saved checkpoint, not only a checkpoint that
+                    // was already marked as broken.
+                    _globalGap = true;
+                    foreach (var (channelId, channel) in _channels)
+                    {
+                        if (channel.RequiresReset)
+                            continue;
+                        if (channel.Broken)
+                        {
+                            var key = new PeerKey(PeerKind.Channel, channelId);
+                            if (_peers is null || !_peers.TryGetFull(key, out _))
+                            {
+                                AddNoticeLocked(
+                                    new UpdateEngineNotice(UpdateNoticeKind.PeerResolutionRequired, channelId));
+                                continue;
+                            }
+                            channel.Broken = false;
+                        }
+                        channel.Gap = true;
+                        channel.EpisodeOpen = true;
+                        EnsureChannelRecoveryLocked(channelId);
+                    }
+                    EnsureGlobalRecoveryLocked();
+                }
+                FlushNotices();
+                await WhenSettledAsync(cancellationToken).ConfigureAwait(false);
+            }
+        }
+        catch
+        {
+            lock (_gate)
+                _starting = false;
+            throw;
+        }
+
+        bool settle;
+        lock (_gate)
+        {
+            _baselineReady = true;
+            _started = true;
+            _starting = false;
+            // Events that arrived while the baseline was being established are applied now, in
+            // arrival order, through the normal gap-checking path.
+            ReplayStartBufferLocked();
+            settle = _globalGap || _channelRecovery.Count != 0;
+        }
+        FlushNotices();
+        if (settle)
+        {
+            await WhenSettledAsync(cancellationToken).ConfigureAwait(false);
+            FlushNotices();
+        }
+    }
+
+    /// <summary>
+    /// Accepts one decoded updates envelope from an incoming message or an RPC result. The engine
+    /// takes ownership of the payloads even when the caller has already abandoned its RPC await.
+    /// </summary>
+    public ValueTask AcceptAsync(UpdatesEnvelope envelope)
+    {
+        ArgumentNullException.ThrowIfNull(envelope);
+        lock (_gate)
+        {
+            if (_disposed)
+                return ValueTask.CompletedTask;
+            ApplyEnvelopeLocked(envelope);
+        }
+        FlushNotices();
+        return ValueTask.CompletedTask;
+    }
+
+    /// <summary>Creates a bounded subscription for all update kinds.</summary>
+    public UpdateSubscription Subscribe(UpdateSubscriptionOptions? options = null)
+    {
+        lock (_gate)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            return AddSubscriptionLocked(options, filter: null);
+        }
+    }
+
+    /// <summary>Creates a bounded subscription that only receives <typeparamref name="T"/> payloads.</summary>
+    public TypedUpdateSubscription<T> Subscribe<T>(UpdateSubscriptionOptions? options = null)
+        where T : class
+    {
+        lock (_gate)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            return new TypedUpdateSubscription<T>(AddSubscriptionLocked(options, typeof(T)));
+        }
+    }
+
+    /// <summary>Registers a synchronous handler; dispose the token to unsubscribe.</summary>
+    public IDisposable On<T>(Action<T> handler, UpdateSubscriptionOptions? options = null)
+        where T : class
+    {
+        ArgumentNullException.ThrowIfNull(handler);
+        return StartHandler<T>(handler, options);
+    }
+
+    /// <summary>Registers an asynchronous handler; dispose the token to unsubscribe.</summary>
+    public IDisposable On<T>(Func<T, ValueTask> handler, UpdateSubscriptionOptions? options = null)
+        where T : class
+    {
+        ArgumentNullException.ThrowIfNull(handler);
+        return StartHandler<T>(handler, options);
+    }
+
+    /// <summary>
+    /// Advances the consumer-acknowledged checkpoint for the cursor's sequence. The acknowledged
+    /// point is monotonic and never passes the engine state; while that sequence is in a gap or
+    /// needs a reset the call is ignored, because delivered events have not filled it.
+    /// </summary>
+    public void Acknowledge(UpdateCursor cursor)
+    {
+        lock (_gate)
+        {
+            if (_disposed || _subscriptions.Exists(static subscription => subscription.RequiresResync))
+                return;
+            switch (cursor.Scope)
+            {
+                case UpdateScope.GlobalPts:
+                    if (!_globalGap && cursor.Pts > _globalAck.Pts && cursor.Pts <= _globalEngine.Pts)
+                        _globalAck = _globalAck with { Pts = cursor.Pts };
+                    break;
+                case UpdateScope.GlobalQts:
+                    if (!_globalGap && cursor.Qts > _globalAck.Qts && cursor.Qts <= _globalEngine.Qts)
+                        _globalAck = _globalAck with { Qts = cursor.Qts };
+                    break;
+                case UpdateScope.GlobalSeq:
+                    if (!_globalGap && cursor.Seq > _globalAck.Seq && cursor.Seq <= _globalEngine.Seq)
+                        _globalAck = _globalAck with { Seq = cursor.Seq };
+                    break;
+                case UpdateScope.GlobalDate:
+                    if (!_globalGap && cursor.Date > _globalAck.Date && cursor.Date <= _globalEngine.Date)
+                        _globalAck = _globalAck with { Date = cursor.Date };
+                    break;
+                case UpdateScope.ChannelPts:
+                    if (_channels.TryGetValue(cursor.ChannelId, out var channel)
+                        && !channel.Gap && !channel.RequiresReset && !channel.Broken
+                        && cursor.Pts > channel.AckPts && cursor.Pts <= channel.Pts)
+                    {
+                        channel.AckPts = cursor.Pts;
+                    }
+                    break;
+                case UpdateScope.None:
+                default:
+                    break;
+            }
+        }
+    }
+
+    /// <summary>Acknowledges the cursor carried by an event that was delivered to the application.</summary>
+    public void Acknowledge(UpdateEvent delivered)
+    {
+        ArgumentNullException.ThrowIfNull(delivered);
+        Acknowledge(delivered.Cursor);
+    }
+
+    /// <summary>Acknowledges the cursor carried by a delivered update.</summary>
+    public void Acknowledge(DeliveredUpdate delivered)
+    {
+        ArgumentNullException.ThrowIfNull(delivered);
+        Acknowledge(delivered.Cursor);
+    }
+
+    /// <summary>Confirms an update after a typed subscription consumer has processed it.</summary>
+    public void Acknowledge<T>(DeliveredUpdate<T> delivered) where T : class => Acknowledge(delivered.Cursor);
+
+    /// <summary>
+    /// Starts reconciliation after an out-of-band indication that a sequence was missed:
+    /// <c>updatesTooLong</c>, a session-level gap after a reconnect, or
+    /// <c>updateChannelTooLong</c>. The call returns immediately; the difference runs in the
+    /// background, so a global gap does not block channel delivery and a channel gap does not
+    /// block other channels or the global sequence.
+    /// </summary>
+    /// <param name="channelId">
+    /// Channel whose <c>pts</c> sequence must be reconciled; <c>null</c> reconciles the global
+    /// sequence. An untracked channel is tracked from <c>pts</c> zero; its difference response
+    /// decides between a normal catch-up and the two-stage reset.
+    /// </param>
+    public void SignalGap(long? channelId = null)
+    {
+        lock (_gate)
+        {
+            if (_disposed)
+                return;
+            if (channelId is { } id)
+                StartChannelGapLocked(GetOrCreateChannelLocked(id));
+            else
+                StartGlobalGapLocked();
+        }
+    }
+
+    /// <summary>Seeds an untracked channel from a dialog's <c>pts</c>.</summary>
+    public void SeedChannel(long channelId, int pts)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegative(pts);
+        lock (_gate)
+        {
+            if (_disposed)
+                return;
+            if (!_channels.TryGetValue(channelId, out var channel))
+            {
+                AddChannelLocked(new ChannelState(channelId) { Pts = pts, AckPts = pts });
+                return;
+            }
+            if (!channel.Gap && !channel.Broken && pts > channel.Pts)
+                channel.Pts = pts;
+        }
+    }
+
+    /// <summary>Explicitly adopts a server state as the new global base point.</summary>
+    public void SeedGlobal(GlobalCursors cursors)
+    {
+        lock (_gate)
+        {
+            if (_disposed)
+                return;
+            _globalEngine = cursors;
+            _globalAck = cursors;
+            _globalGap = false;
+            _globalDecodeFailed = false;
+            _globalBuffer.Clear();
+            _globalBufferedEvents = 0;
+            _globalBufferOverflow = false;
+            _baselineReady = true;
+            ReplayStartBufferLocked();
+        }
+    }
+
+    /// <summary>
+    /// Explicitly accepts a fresh global base after <c>DifferenceDecodeFailed</c>. The missed
+    /// interval is treated as lost, not delivered; channel points are left untouched.
+    /// </summary>
+    public async Task ResyncFromServerStateAsync(CancellationToken cancellationToken = default)
+    {
+        if (!_options.AllowGlobalResetAfterDecodeFailure)
+            throw new InvalidOperationException("Resetting a global update checkpoint is disabled.");
+        var state = await _backend.GetStateAsync(cancellationToken).ConfigureAwait(false);
+        lock (_gate)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            _globalEngine = state;
+            _globalAck = state;
+            _globalGap = false;
+            _globalDecodeFailed = false;
+            _globalBuffer.Clear();
+            _globalBufferedEvents = 0;
+            _globalBufferOverflow = false;
+            _baselineReady = true;
+            ReplayStartBufferLocked();
+        }
+    }
+
+    /// <summary>Resume a failed difference from the existing confirmed checkpoint without skipping the gap.</summary>
+    public async Task RetryGlobalDifferenceAsync(CancellationToken cancellationToken = default)
+    {
+        Task? recovery;
+        lock (_gate)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            if (_globalDecodeFailed)
+            {
+                _globalEngine = _globalAck;
+                _globalDecodeFailed = false;
+                _globalGap = true;
+                EnsureGlobalRecoveryLocked();
+            }
+            recovery = _globalRecovery;
+        }
+        if (recovery is not null)
+            await recovery.WaitAsync(cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Retries a channel that needs an external <c>InputChannel</c> or whose difference could not
+    /// be applied. Other channels are unaffected; returns when this channel's attempt settles.
+    /// </summary>
+    public async Task RetryChannelAsync(long channelId, CancellationToken cancellationToken = default)
+    {
+        Task? recovery;
+        lock (_gate)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            if (!_channels.TryGetValue(channelId, out var channel))
+                return;
+            channel.Broken = false;
+            channel.RequiresReset = false;
+            channel.Buffer.Clear();
+            channel.BufferOverflow = false;
+            channel.Gap = true;
+            channel.EpisodeOpen = true;
+            EnsureChannelRecoveryLocked(channelId);
+            _channelRecovery.TryGetValue(channelId, out recovery);
+        }
+        if (recovery is not null)
+            await AwaitQuietlyAsync(recovery, cancellationToken).ConfigureAwait(false);
+        FlushNotices();
+    }
+
+    /// <summary>Builds the consumer-acknowledged checkpoint for the account snapshot.</summary>
+    public UpdateCheckpoint CaptureCheckpoint()
+    {
+        lock (_gate)
+        {
+            var channelPts = new Dictionary<long, int>(_channels.Count);
+            var broken = new HashSet<long>();
+            var requiringReset = new HashSet<long>();
+            var inGap = new HashSet<long>();
+            foreach (var (channelId, channel) in _channels)
+            {
+                channelPts[channelId] = channel.AckPts;
+                if (channel.Broken)
+                    broken.Add(channelId);
+                if (channel.RequiresReset)
+                    requiringReset.Add(channelId);
+                if (channel.Gap)
+                    inGap.Add(channelId);
+            }
+            return new UpdateCheckpoint
+            {
+                Global = _globalAck,
+                ChannelPts = channelPts,
+                BrokenChannels = broken,
+                ChannelsRequiringReset = requiringReset,
+                ChannelsInGap = inGap,
+                GlobalGap = _globalGap,
+                Peers = _peers?.Snapshot(_options.CheckpointPeerLimit) ?? [],
+            };
+        }
+    }
+
+    /// <summary>Waits until no recovery loop is in flight.</summary>
+    public async Task WhenSettledAsync(CancellationToken cancellationToken = default)
+    {
+        while (true)
+        {
+            Task[] pending;
+            lock (_gate)
+                pending = PendingRecoveryLocked();
+            if (pending.Length == 0)
+                return;
+            await AwaitQuietlyAsync(Task.WhenAll(pending), cancellationToken).ConfigureAwait(false);
+        }
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        Task[] pending;
+        UpdateSubscription[] subscriptions;
+        lock (_gate)
+        {
+            if (_disposed)
+                return;
+            _disposed = true;
+            pending = PendingRecoveryLocked();
+            subscriptions = [.. _subscriptions];
+            _subscriptions.Clear();
+            _channels.Clear();
+            _channelLru.Clear();
+            _globalBuffer.Clear();
+            _globalBufferedEvents = 0;
+            _startBuffer.Clear();
+            _startBufferedEvents = 0;
+            _pendingNotices.Clear();
+        }
+        await _dispose.CancelAsync().ConfigureAwait(false);
+        try
+        {
+            // A backend that ignores cancellation must not hang shutdown; recovery state stays in
+            // the engine and the process decides whether to abort.
+            await Task.WhenAll(pending).WaitAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false);
+        }
+        catch (Exception)
+        {
+            // Cancellation, timeout and recovery faults are all expected during shutdown.
+        }
+        foreach (var subscription in subscriptions)
+            await subscription.DisposeAsync().ConfigureAwait(false);
+        _dispose.Dispose();
+    }
+
+    // ----------------------------------------------------------------- live state
+
+    private void ApplyEnvelopeLocked(UpdatesEnvelope envelope)
+    {
+        // Entities are stored before any cursor may advance.
+        if (envelope.Users.Count != 0)
+            _peers?.PutRange(envelope.Users);
+        if (envelope.Chats.Count != 0)
+            _peers?.PutRange(envelope.Chats);
+
+        if (!_baselineReady)
+        {
+            // No base point yet: cursors cannot be compared, so the envelope waits for the
+            // baseline instead of being dropped or starting a difference from zero.
+            BufferStartLocked(envelope);
+            return;
+        }
+
+        if (envelope.Seq > 0)
+        {
+            if (envelope.Seq <= _globalEngine.Seq)
+                return;
+            int first = envelope.SeqStart != 0 ? envelope.SeqStart : envelope.Seq;
+            if (_globalGap || first > (long)_globalEngine.Seq + 1)
+            {
+                // updatesCombined may span several sequence numbers; the container is atomic, so
+                // it waits for the difference as a whole.
+                StartGlobalGapLocked();
+                BufferGlobalEventsLocked(envelope.Updates, envelope.SeqStart, envelope.Seq, envelope.Date);
+                return;
+            }
+        }
+
+        if (!_globalGap && envelope.Date > _globalEngine.Date)
+            _globalEngine = _globalEngine with { Date = envelope.Date };
+
+        foreach (var update in envelope.Updates)
+            ApplyEventLocked(update);
+
+        if (envelope.Seq > 0 && envelope.Seq > _globalEngine.Seq && !_globalGap)
+            _globalEngine = _globalEngine with { Seq = envelope.Seq };
+    }
+
+    private void ApplyEventLocked(UpdateEvent update)
+    {
+        var cursor = update.Cursor;
+        switch (cursor.Scope)
+        {
+            case UpdateScope.GlobalPts:
+                ApplyGlobalPtsLocked(update, cursor.Pts, cursor.PtsCount);
+                break;
+            case UpdateScope.GlobalQts:
+                ApplyGlobalQtsLocked(update, cursor.Qts, cursor.QtsCount);
+                break;
+            case UpdateScope.GlobalSeq:
+                ApplyGlobalSeqLocked(update, cursor.Seq);
+                break;
+            case UpdateScope.GlobalDate:
+                if (cursor.Date > _globalEngine.Date)
+                    _globalEngine = _globalEngine with { Date = cursor.Date };
+                DeliverLocked(update);
+                break;
+            case UpdateScope.ChannelPts:
+                ApplyChannelEventLocked(update, cursor);
+                break;
+            default:
+                DeliverLocked(update);
+                break;
+        }
+    }
+
+    private void ApplyGlobalPtsLocked(UpdateEvent update, int pts, int count)
+    {
+        if (_globalGap && !_applyingDifference)
+        {
+            BufferGlobalLocked(update);
+            return;
+        }
+        if (count <= 0)
+        {
+            if (pts > _globalEngine.Pts)
+                _globalEngine = _globalEngine with { Pts = pts };
+            DeliverLocked(update);
+            return;
+        }
+        if (pts <= _globalEngine.Pts)
+            return;
+        if (pts != _globalEngine.Pts + count)
+        {
+            if (_applyingDifference)
+            {
+                _differenceInconsistent = true;
+                return;
+            }
+            StartGlobalGapLocked();
+            BufferGlobalLocked(update);
+            return;
+        }
+        _globalEngine = _globalEngine with { Pts = pts };
+        DeliverLocked(update);
+    }
+
+    private void ApplyGlobalQtsLocked(UpdateEvent update, int qts, int count)
+    {
+        if (_globalGap && !_applyingDifference)
+        {
+            BufferGlobalLocked(update);
+            return;
+        }
+        if (count <= 0)
+        {
+            if (qts > _globalEngine.Qts)
+                _globalEngine = _globalEngine with { Qts = qts };
+            DeliverLocked(update);
+            return;
+        }
+        if (qts <= _globalEngine.Qts)
+            return;
+        if (qts != _globalEngine.Qts + count)
+        {
+            if (_applyingDifference)
+            {
+                _differenceInconsistent = true;
+                return;
+            }
+            StartGlobalGapLocked();
+            BufferGlobalLocked(update);
+            return;
+        }
+        _globalEngine = _globalEngine with { Qts = qts };
+        DeliverLocked(update);
+    }
+
+    private void ApplyGlobalSeqLocked(UpdateEvent update, int seq)
+    {
+        if (_globalGap && !_applyingDifference)
+        {
+            BufferGlobalLocked(update);
+            return;
+        }
+        if (seq <= _globalEngine.Seq)
+            return;
+        if (seq != _globalEngine.Seq + 1)
+        {
+            if (_applyingDifference)
+            {
+                _differenceInconsistent = true;
+                return;
+            }
+            StartGlobalGapLocked();
+            BufferGlobalLocked(update);
+            return;
+        }
+        _globalEngine = _globalEngine with { Seq = seq };
+        DeliverLocked(update);
+    }
+
+    private void ApplyChannelEventLocked(UpdateEvent update, UpdateCursor cursor)
+    {
+        var channel = GetOrCreateChannelLocked(cursor.ChannelId);
+        if ((channel.Gap || channel.RequiresReset) && !_applyingDifference)
+        {
+            BufferChannelLocked(channel, update);
+            return;
+        }
+        if (cursor.PtsCount <= 0)
+        {
+            if (cursor.Pts > channel.Pts)
+                channel.Pts = cursor.Pts;
+            DeliverLocked(update);
+            return;
+        }
+        if (cursor.Pts <= channel.Pts)
+            return;
+        if (cursor.Pts != channel.Pts + cursor.PtsCount)
+        {
+            if (_applyingDifference)
+            {
+                _differenceInconsistent = true;
+                return;
+            }
+            StartChannelGapLocked(channel);
+            BufferChannelLocked(channel, update);
+            return;
+        }
+        channel.Pts = cursor.Pts;
+        DeliverLocked(update);
+    }
+
+    private void DeliverLocked(UpdateEvent update)
+    {
+        if (_subscriptions.Count == 0)
+            return;
+        var delivered = new DeliveredUpdate
+        {
+            Payload = update.Payload,
+            Cursor = update.Cursor,
+            Category = update.Category,
+            CoalesceKey = update.CoalesceKey,
+        };
+        foreach (var subscription in _subscriptions)
+        {
+            switch (subscription.Publish(delivered))
+            {
+                case PublishOutcome.NormalOverflow:
+                    AddNoticeLocked(new UpdateEngineNotice(UpdateNoticeKind.ResyncRequired));
+                    break;
+                case PublishOutcome.LiveLost:
+                    AddNoticeLocked(new UpdateEngineNotice(UpdateNoticeKind.LiveEventsLost));
+                    break;
+            }
+        }
+    }
+
+    private void BufferGlobalLocked(UpdateEvent update) => BufferGlobalEventsLocked([update]);
+
+    private void BufferGlobalEventsLocked(IReadOnlyList<UpdateEvent> updates, int seqStart = 0, int seq = 0, int date = 0)
+    {
+        // Channel and unscoped updates do not belong to the global sequence, so they keep flowing
+        // while the global difference runs: one broken sequence never blocks the others.
+        List<UpdateEvent>? pending = null;
+        foreach (var update in updates)
+        {
+            if (update.Cursor.Scope == UpdateScope.ChannelPts || (seq == 0 && update.Cursor.Scope == UpdateScope.None))
+                ApplyEventLocked(update);
+            else
+                (pending ??= []).Add(update);
+        }
+
+        _globalGap = true;
+        if (pending is null && seq == 0)
+        {
+            EnsureGlobalRecoveryLocked();
+            return;
+        }
+        int cost = Math.Max(1, pending?.Count ?? 0);
+        if (_globalBufferedEvents + cost > _options.GlobalLiveBufferCapacity)
+        {
+            // The bounded buffer is full: drop it and let the difference start over from the
+            // engine point. Nothing is acknowledged by this.
+            _globalBuffer.Clear();
+            _globalBufferedEvents = 0;
+            _globalBufferOverflow = true;
+            EnsureGlobalRecoveryLocked();
+            return;
+        }
+        _globalBuffer.Enqueue(new UpdatesEnvelope { Updates = pending ?? [], SeqStart = seqStart, Seq = seq, Date = date });
+        _globalBufferedEvents += cost;
+        EnsureGlobalRecoveryLocked();
+    }
+
+    private void BufferStartLocked(UpdatesEnvelope envelope)
+    {
+        int cost = Math.Max(1, envelope.Updates.Count);
+        if (_startBufferedEvents + cost > _options.GlobalLiveBufferCapacity)
+        {
+            _startBuffer.Clear();
+            _startBufferedEvents = 0;
+            _startBufferOverflow = true;
+            return;
+        }
+        _startBuffer.Enqueue(envelope);
+        _startBufferedEvents += cost;
+    }
+
+    private void ReplayStartBufferLocked()
+    {
+        bool overflow = _startBufferOverflow;
+        _startBufferOverflow = false;
+        _startBufferedEvents = 0;
+        if (overflow)
+        {
+            // Pre-baseline events were dropped; only a difference can restore them.
+            _startBuffer.Clear();
+            StartGlobalGapLocked();
+            return;
+        }
+        while (_startBuffer.Count != 0)
+            ApplyEnvelopeLocked(_startBuffer.Dequeue());
+    }
+
+    private void StartGlobalGapLocked()
+    {
+        _globalGap = true;
+        EnsureGlobalRecoveryLocked();
+    }
+
+    private void StartChannelGapLocked(ChannelState channel)
+    {
+        channel.Gap = true;
+        channel.EpisodeOpen = true;
+        EnsureChannelRecoveryLocked(channel.ChannelId);
+    }
+
+    private void BufferChannelLocked(ChannelState channel, UpdateEvent update)
+    {
+        if (channel.Buffer.Count >= _options.ChannelLiveBufferCapacity)
+        {
+            channel.Buffer.Clear();
+            channel.BufferOverflow = true;
+            channel.Gap = true;
+            channel.EpisodeOpen = true;
+            EnsureChannelRecoveryLocked(channel.ChannelId);
+            return;
+        }
+        channel.Buffer.Enqueue(update);
+        if (!channel.Gap)
+            channel.Gap = true;
+        EnsureChannelRecoveryLocked(channel.ChannelId);
+    }
+
+    private ChannelState GetOrCreateChannelLocked(long channelId)
+    {
+        if (_channels.TryGetValue(channelId, out var channel))
+        {
+            TouchChannelLocked(channel);
+            return channel;
+        }
+        channel = new ChannelState(channelId);
+        AddChannelLocked(channel);
+        return channel;
+    }
+
+    private void AddChannelLocked(ChannelState channel)
+    {
+        _channels[channel.ChannelId] = channel;
+        channel.LruNode = _channelLru.AddLast(channel.ChannelId);
+        EvictChannelsLocked(channel.ChannelId);
+    }
+
+    private void TouchChannelLocked(ChannelState channel)
+    {
+        if (channel.LruNode is null)
+            return;
+        _channelLru.Remove(channel.LruNode);
+        _channelLru.AddLast(channel.LruNode);
+    }
+
+    private void EvictChannelsLocked(long protectedChannelId)
+    {
+        while (_channels.Count > _options.MaxTrackedChannels)
+        {
+            long? candidate = null;
+            foreach (long channelId in _channelLru)
+            {
+                if (channelId == protectedChannelId)
+                    continue;
+                if (!_channels.TryGetValue(channelId, out var state))
+                {
+                    candidate = channelId;
+                    break;
+                }
+                if (!state.Gap && !state.Broken && !state.RequiresReset)
+                {
+                    candidate = channelId;
+                    break;
+                }
+            }
+            if (candidate is not { } evict || !_channels.Remove(evict, out var channel))
+                return;
+            _channelLru.Remove(channel.LruNode!);
+        }
+    }
+
+    // ----------------------------------------------------------------- recovery
+
+    private void EnsureGlobalRecoveryLocked()
+    {
+        if (_disposed || _globalRecovery is not null || !_globalGap || _globalDecodeFailed)
+            return;
+        _globalRecovery = Task.Run(() => RunGlobalRecoveryAsync(_dispose.Token));
+    }
+
+    private void EnsureChannelRecoveryLocked(long channelId)
+    {
+        if (_disposed || _channelRecovery.ContainsKey(channelId))
+            return;
+        if (!_channels.TryGetValue(channelId, out var channel)
+            || !channel.Gap || channel.Broken || channel.RequiresReset)
+            return;
+        _channelRecovery[channelId] = Task.Run(() => RunChannelRecoveryAsync(channelId, _dispose.Token));
+    }
+
+    private async Task RunGlobalRecoveryAsync(CancellationToken cancellationToken)
+    {
+        try
+        {
+            while (true)
+            {
+                GlobalCursors from;
+                lock (_gate)
+                {
+                    if (_disposed || !_globalGap || _globalDecodeFailed)
+                        return;
+                    from = _globalEngine;
+                }
+
+                GlobalDifferenceResult result;
+                try
+                {
+                    result = await _backend
+                        .GetDifferenceAsync(from, _options.DifferenceSliceLimit, cancellationToken)
+                        .ConfigureAwait(false);
+                }
+                catch (UpdateDifferenceDecodeException)
+                {
+                    lock (_gate)
+                    {
+                        _globalDecodeFailed = true;
+                        AddNoticeLocked(new UpdateEngineNotice(UpdateNoticeKind.DifferenceDecodeFailed));
+                    }
+                    FlushNotices();
+                    return;
+                }
+                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                {
+                    return;
+                }
+                catch (Exception) when (!cancellationToken.IsCancellationRequested)
+                {
+                    if (!await DelayRetryAsync(cancellationToken).ConfigureAwait(false))
+                        return;
+                    continue;
+                }
+
+                GlobalStep step;
+                lock (_gate)
+                    step = ApplyGlobalDifferenceLocked(result);
+
+                if (step == GlobalStep.NeedServerState)
+                {
+                    GlobalCursors state;
+                    try
+                    {
+                        state = await _backend.GetStateAsync(cancellationToken).ConfigureAwait(false);
+                    }
+                    catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                    {
+                        return;
+                    }
+                    catch (Exception) when (!cancellationToken.IsCancellationRequested)
+                    {
+                        if (!await DelayRetryAsync(cancellationToken).ConfigureAwait(false))
+                            return;
+                        continue;
+                    }
+
+                    bool resolved;
+                    lock (_gate)
+                        resolved = AdoptGlobalStateLocked(state);
+                    FlushNotices();
+                    if (resolved)
+                        return;
+                    continue;
+                }
+
+                FlushNotices();
+                if (step is GlobalStep.Resolved or GlobalStep.Failed)
+                    return;
+
+                // A difference that neither resolved the gap nor moved the engine point would spin;
+                // retry at the configured pace instead.
+                bool stalled;
+                lock (_gate)
+                    stalled = _globalGap && _globalEngine == from;
+                if (stalled && !await DelayRetryAsync(cancellationToken).ConfigureAwait(false))
+                    return;
+            }
+        }
+        finally
+        {
+            lock (_gate)
+            {
+                _globalRecovery = null;
+                if (!_disposed && _globalGap && !_globalDecodeFailed)
+                    EnsureGlobalRecoveryLocked();
+            }
+        }
+    }
+
+    private GlobalStep ApplyGlobalDifferenceLocked(GlobalDifferenceResult result)
+    {
+        if (_globalBufferOverflow)
+        {
+            // The live buffer overflowed mid-recovery; ask again from the current engine point.
+            _globalBufferOverflow = false;
+            return GlobalStep.Continue;
+        }
+
+        switch (result.Kind)
+        {
+            case GlobalDifferenceKind.Slice:
+                if (result.Envelope is not null && !ApplyDifferenceEnvelopeLocked(result.Envelope))
+                    return GlobalStep.Continue;
+                if (result.NextCursors is { } next)
+                    AdvanceGlobalToLocked(next);
+                return GlobalStep.Continue;
+
+            case GlobalDifferenceKind.Final:
+            case GlobalDifferenceKind.Empty:
+                if (result.Envelope is not null && !ApplyDifferenceEnvelopeLocked(result.Envelope))
+                    return GlobalStep.Continue;
+                if (result.NextCursors is { } finalCursors)
+                    AdvanceGlobalToLocked(finalCursors);
+                return DrainGlobalBufferLocked() ? GlobalStep.Resolved : GlobalStep.Continue;
+
+            case GlobalDifferenceKind.TooLong:
+                if (!_options.AllowGlobalResetOnTooLong)
+                {
+                    _globalDecodeFailed = true;
+                    AddNoticeLocked(new UpdateEngineNotice(UpdateNoticeKind.DifferenceDecodeFailed));
+                    return GlobalStep.Failed;
+                }
+                return GlobalStep.NeedServerState;
+
+            default:
+                return GlobalStep.Failed;
+        }
+    }
+
+    private bool AdoptGlobalStateLocked(GlobalCursors state)
+    {
+        // A global too-long interval is lost, not delivered: the available state becomes the base
+        // for both live and acknowledged cursors. Channel points are untouched.
+        _globalEngine = state;
+        _globalAck = state;
+        _globalBufferOverflow = false;
+        _globalBufferedEvents = 0;
+        return DrainGlobalBufferLocked();
+    }
+
+    private bool ApplyDifferenceEnvelopeLocked(UpdatesEnvelope envelope)
+    {
+        if (envelope.Users.Count != 0)
+            _peers?.PutRange(envelope.Users);
+        if (envelope.Chats.Count != 0)
+            _peers?.PutRange(envelope.Chats);
+
+        // Difference data is the authoritative sequence: it must be applied in place, not queued
+        // behind the live gap it is closing. A break inside it means this attempt is unusable.
+        _applyingDifference = true;
+        _differenceInconsistent = false;
+        try
+        {
+            foreach (var update in envelope.Updates)
+            {
+                ApplyEventLocked(update);
+                if (_differenceInconsistent)
+                    break;
+            }
+        }
+        finally
+        {
+            _applyingDifference = false;
+        }
+
+        if (!_differenceInconsistent && envelope.Date > _globalEngine.Date)
+            _globalEngine = _globalEngine with { Date = envelope.Date };
+        return !_differenceInconsistent;
+    }
+
+    private void AdvanceGlobalToLocked(GlobalCursors cursors)
+    {
+        _globalEngine = new GlobalCursors(
+            Math.Max(_globalEngine.Pts, cursors.Pts),
+            Math.Max(_globalEngine.Qts, cursors.Qts),
+            Math.Max(_globalEngine.Seq, cursors.Seq),
+            Math.Max(_globalEngine.Date, cursors.Date));
+    }
+
+    private bool DrainGlobalBufferLocked()
+    {
+        _globalGap = false;
+        while (_globalBuffer.Count != 0)
+        {
+            var buffered = _globalBuffer.Dequeue();
+            _globalBufferedEvents -= Math.Max(1, buffered.Updates.Count);
+            ApplyEnvelopeLocked(buffered);
+            if (_globalGap)
+                return false; // the sequence broke again; recovery restarts from the engine point
+        }
+        _globalBufferedEvents = 0;
+        AddNoticeLocked(new UpdateEngineNotice(UpdateNoticeKind.GapRecovered));
+        return true;
+    }
+
+    private async Task RunChannelRecoveryAsync(long channelId, CancellationToken cancellationToken)
+    {
+        try
+        {
+            while (true)
+            {
+                int from;
+                lock (_gate)
+                {
+                    if (_disposed)
+                        return;
+                    if (!_channels.TryGetValue(channelId, out var channel)
+                        || !channel.Gap || channel.Broken || channel.RequiresReset)
+                        return;
+                    from = channel.Pts;
+                }
+
+                ChannelDifferenceResult result;
+                try
+                {
+                    result = await _backend
+                        .GetChannelDifferenceAsync(channelId, from, _options.DifferenceSliceLimit, cancellationToken)
+                        .ConfigureAwait(false);
+                }
+                catch (PeerResolutionRequiredException)
+                {
+                    MarkChannelBrokenLocked(channelId);
+                    FlushNotices();
+                    return;
+                }
+                catch (ChannelResetRequiredException)
+                {
+                    MarkChannelResetRequiredLocked(channelId);
+                    FlushNotices();
+                    return;
+                }
+                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                {
+                    return;
+                }
+                catch (Exception) when (!cancellationToken.IsCancellationRequested)
+                {
+                    if (!await DelayRetryAsync(cancellationToken).ConfigureAwait(false))
+                        return;
+                    continue;
+                }
+
+                if (result.Kind == ChannelDifferenceKind.TooLong)
+                {
+                    if (!await ResetChannelFromHistoryAsync(channelId, result, cancellationToken)
+                        .ConfigureAwait(false))
+                        return;
+                    FlushNotices();
+                    continue;
+                }
+
+                bool resolved = false;
+                bool unusable = false;
+                bool stalled = false;
+                lock (_gate)
+                {
+                    if (!_channels.TryGetValue(channelId, out var channel))
+                        return;
+                    if (channel.BufferOverflow)
+                    {
+                        channel.BufferOverflow = false;
+                    }
+                    else
+                    {
+                        if (result.Envelope is not null
+                            && !ApplyChannelDifferenceEnvelopeLocked(channelId, result.Envelope))
+                        {
+                            // An unusable slice: ask again from the point the engine really reached.
+                            unusable = true;
+                        }
+                        else
+                        {
+                            bool drained = !result.Final || DrainChannelBufferLocked(channel);
+                            if (result.NewPts > channel.Pts)
+                                channel.Pts = result.NewPts;
+                            if (result.Final && drained)
+                            {
+                                channel.Gap = false;
+                                if (channel.EpisodeOpen)
+                                {
+                                    channel.EpisodeOpen = false;
+                                    AddNoticeLocked(new UpdateEngineNotice(UpdateNoticeKind.GapRecovered, channelId));
+                                }
+                                resolved = true;
+                            }
+                            else
+                            {
+                                // No progress and not final: retry at the configured pace.
+                                stalled = channel.Pts == from;
+                            }
+                        }
+                    }
+                }
+                FlushNotices();
+                if (resolved)
+                    return;
+                if ((unusable || stalled) && !await DelayRetryAsync(cancellationToken).ConfigureAwait(false))
+                    return;
+            }
+        }
+        finally
+        {
+            lock (_gate)
+            {
+                _channelRecovery.Remove(channelId);
+                if (!_disposed && _channels.TryGetValue(channelId, out var channel)
+                    && channel.Gap && !channel.Broken && !channel.RequiresReset)
+                    EnsureChannelRecoveryLocked(channelId);
+            }
+        }
+    }
+
+    /// <summary>
+    /// Two-stage channel reset: take the dialog point before loading history, replace the window,
+    /// then catch up from the taken point — never from a point moved forward by the load time.
+    /// </summary>
+    private async Task<bool> ResetChannelFromHistoryAsync(long channelId, ChannelDifferenceResult result,
+        CancellationToken cancellationToken)
+    {
+        if (!_options.AllowChannelResetOnTooLong)
+        {
+            MarkChannelResetRequiredLocked(channelId);
+            FlushNotices();
+            return false;
+        }
+
+        int? dialogPts = result.DialogPts;
+        if (dialogPts is null)
+        {
+            try
+            {
+                dialogPts = await _backend.GetChannelDialogPtsAsync(channelId, cancellationToken).ConfigureAwait(false);
+            }
+            catch (PeerResolutionRequiredException)
+            {
+                MarkChannelBrokenLocked(channelId);
+                FlushNotices();
+                return false;
+            }
+            catch (ChannelResetRequiredException)
+            {
+                MarkChannelResetRequiredLocked(channelId);
+                FlushNotices();
+                return false;
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                return false;
+            }
+            catch (Exception) when (!cancellationToken.IsCancellationRequested)
+            {
+                return await DelayRetryAsync(cancellationToken).ConfigureAwait(false);
+            }
+        }
+
+        if (dialogPts is null)
+        {
+            MarkChannelResetRequiredLocked(channelId);
+            FlushNotices();
+            return false;
+        }
+
+        ChannelHistoryWindow window;
+        try
+        {
+            window = await _backend.GetChannelHistoryAsync(channelId, _options.ChannelHistoryLimit, cancellationToken)
+                .ConfigureAwait(false);
+        }
+        catch (PeerResolutionRequiredException)
+        {
+            MarkChannelBrokenLocked(channelId);
+            FlushNotices();
+            return false;
+        }
+        catch (ChannelResetRequiredException)
+        {
+            MarkChannelResetRequiredLocked(channelId);
+            FlushNotices();
+            return false;
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            return false;
+        }
+        catch (Exception) when (!cancellationToken.IsCancellationRequested)
+        {
+            return await DelayRetryAsync(cancellationToken).ConfigureAwait(false);
+        }
+
+        var replacement = new ChannelHistoryWindow
+        {
+            ChannelId = channelId,
+            Pts = dialogPts.Value,
+            Messages = window.Messages,
+            Users = window.Users,
+            Chats = window.Chats,
+        };
+        if (_options.ApplyChannelHistoryWindowAsync is { } apply)
+        {
+            try { await apply(replacement, cancellationToken).ConfigureAwait(false); }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { return false; }
+            catch (Exception)
+            {
+                MarkChannelResetRequiredLocked(channelId);
+                FlushNotices();
+                return false;
+            }
+        }
+
+        lock (_gate)
+        {
+            if (!_channels.TryGetValue(channelId, out var channel))
+                return false;
+            if (window.Users.Count != 0)
+                _peers?.PutRange(window.Users);
+            if (window.Chats.Count != 0)
+                _peers?.PutRange(window.Chats);
+
+            // The history window replaces the local window; its messages are not new updates.
+            channel.Pts = dialogPts.Value;
+            channel.Buffer.Clear();
+            channel.BufferOverflow = false;
+            AddNoticeLocked(new UpdateEngineNotice(UpdateNoticeKind.HistoryWindowReplaced, channelId, replacement));
+        }
+        return true;
+    }
+
+    private bool ApplyChannelDifferenceEnvelopeLocked(long channelId, UpdatesEnvelope envelope)
+    {
+        _applyingDifference = true;
+        _differenceInconsistent = false;
+        try
+        {
+            foreach (var update in envelope.Updates)
+            {
+                var cursor = update.Cursor;
+                if (cursor.Scope == UpdateScope.ChannelPts && cursor.ChannelId != channelId)
+                {
+                    ApplyEventLocked(update);
+                    continue;
+                }
+                // The difference order is authoritative; duplicates are filtered by pts/pts_count,
+                // not by message id, because one entry can be edited several times at successive pts.
+                if (cursor.Scope == UpdateScope.ChannelPts && cursor.Pts > 0
+                    && _channels.TryGetValue(channelId, out var channel) && cursor.Pts <= channel.Pts)
+                    continue;
+                ApplyEventLocked(update);
+                if (_differenceInconsistent)
+                    break;
+            }
+        }
+        finally
+        {
+            _applyingDifference = false;
+        }
+        return !_differenceInconsistent;
+    }
+
+    private bool DrainChannelBufferLocked(ChannelState channel)
+    {
+        channel.Gap = false;
+        while (channel.Buffer.Count != 0)
+        {
+            var update = channel.Buffer.Dequeue();
+            ApplyEventLocked(update);
+            if (channel.Gap)
+                return false;
+        }
+        return true;
+    }
+
+    private void MarkChannelBrokenLocked(long channelId)
+    {
+        if (!_channels.TryGetValue(channelId, out var channel))
+            return;
+        channel.Broken = true;
+        channel.Buffer.Clear();
+        AddNoticeLocked(new UpdateEngineNotice(UpdateNoticeKind.PeerResolutionRequired, channelId));
+    }
+
+    private void MarkChannelResetRequiredLocked(long channelId)
+    {
+        if (!_channels.TryGetValue(channelId, out var channel))
+            return;
+        channel.RequiresReset = true;
+        channel.Buffer.Clear();
+        AddNoticeLocked(new UpdateEngineNotice(UpdateNoticeKind.ChannelResetRequired, channelId));
+    }
+
+    // ----------------------------------------------------------------- helpers
+
+    private UpdateSubscription AddSubscriptionLocked(UpdateSubscriptionOptions? options, Type? filter)
+    {
+        options ??= new UpdateSubscriptionOptions { Capacity = _options.DefaultSubscriptionCapacity };
+        var subscription = new UpdateSubscription(options, filter, OnSubscriptionRemoved);
+        _subscriptions.Add(subscription);
+        return subscription;
+    }
+
+    private void OnSubscriptionRemoved(UpdateSubscription subscription)
+    {
+        lock (_gate)
+            _subscriptions.Remove(subscription);
+    }
+
+    private IDisposable StartHandler<T>(object handler, UpdateSubscriptionOptions? options)
+        where T : class
+    {
+        var subscription = Subscribe<T>(options);
+        var stop = new CancellationTokenSource();
+        var pump = Task.Run(async () =>
+        {
+            try
+            {
+                while (true)
+                {
+                    var delivered = await subscription.ReadAsync(stop.Token).ConfigureAwait(false);
+                    if (handler is Action<T> action)
+                        action(delivered.Payload);
+                    else
+                        await ((Func<T, ValueTask>)handler)(delivered.Payload).ConfigureAwait(false);
+                }
+            }
+            catch (OperationCanceledException) when (stop.IsCancellationRequested) { }
+            catch (ChannelClosedException) { }
+        });
+        return new HandlerToken<T>(stop, subscription, pump);
+    }
+
+    private async Task<bool> DelayRetryAsync(CancellationToken cancellationToken)
+    {
+        try
+        {
+            await Task.Delay(_options.RetryDelay, _options.TimeProvider, cancellationToken).ConfigureAwait(false);
+            return !cancellationToken.IsCancellationRequested;
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            return false;
+        }
+    }
+
+    private static async Task AwaitQuietlyAsync(Task task, CancellationToken cancellationToken)
+    {
+        try
+        {
+            await task.WaitAsync(cancellationToken).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { }
+        catch (Exception)
+        {
+            // Recovery loops record their own state; a completed task never rethrows to callers.
+        }
+    }
+
+    private Task[] PendingRecoveryLocked()
+    {
+        var pending = new List<Task>(_channelRecovery.Count + 1);
+        if (_globalRecovery is not null)
+            pending.Add(_globalRecovery);
+        foreach (var task in _channelRecovery.Values)
+            pending.Add(task);
+        return [.. pending];
+    }
+
+    private UpdateEngineState SnapshotStateLocked()
+    {
+        var channelPts = new Dictionary<long, int>(_channels.Count);
+        var broken = new HashSet<long>();
+        var requiringReset = new HashSet<long>();
+        var inGap = new HashSet<long>();
+        bool resync = false;
+        foreach (var (channelId, channel) in _channels)
+        {
+            channelPts[channelId] = channel.Pts;
+            if (channel.Broken)
+                broken.Add(channelId);
+            if (channel.RequiresReset)
+                requiringReset.Add(channelId);
+            if (channel.Gap)
+                inGap.Add(channelId);
+        }
+        foreach (var subscription in _subscriptions)
+        {
+            if (subscription.RequiresResync)
+                resync = true;
+        }
+        return new UpdateEngineState
+        {
+            Global = _globalEngine,
+            ChannelPts = channelPts,
+            GlobalGap = _globalGap,
+            RequiresResync = resync,
+            DifferenceDecodeFailed = _globalDecodeFailed,
+            BrokenChannels = broken,
+            ChannelsRequiringReset = requiringReset,
+            ChannelsInGap = inGap,
+            PeerResolutionRequired = broken.Count != 0,
+            IsRecovering = _globalRecovery is not null || _channelRecovery.Count != 0,
+            LiveBufferDepth = _globalBufferedEvents + _startBufferedEvents,
+            TrackedChannels = _channels.Count,
+        };
+    }
+
+    private void AddNoticeLocked(UpdateEngineNotice notice) => _pendingNotices.Add(notice);
+
+    private void FlushNotices()
+    {
+        lock (_gate)
+        {
+            if (_flushingNotices || _pendingNotices.Count == 0)
+                return;
+            _flushingNotices = true;
+        }
+        try
+        {
+            while (true)
+            {
+                UpdateEngineNotice notice;
+                lock (_gate)
+                {
+                    if (_pendingNotices.Count == 0)
+                        break;
+                    notice = _pendingNotices[0];
+                    _pendingNotices.RemoveAt(0);
+                }
+                try
+                {
+                    Notice?.Invoke(notice);
+                }
+                catch (Exception)
+                {
+                    // A notice handler must not break update processing.
+                }
+            }
+        }
+        finally
+        {
+            lock (_gate)
+                _flushingNotices = false;
+        }
+    }
+
+    private static void ValidateOptions(UpdateEngineOptions options)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(options.GlobalLiveBufferCapacity);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(options.ChannelLiveBufferCapacity);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(options.DefaultSubscriptionCapacity);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(options.MaxTrackedChannels);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(options.DifferenceSliceLimit);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(options.ChannelHistoryLimit);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(options.CheckpointPeerLimit);
+        if (options.RetryDelay < TimeSpan.Zero)
+            throw new ArgumentOutOfRangeException(nameof(options), "RetryDelay must not be negative.");
+    }
+
+    private enum GlobalStep
+    {
+        Continue,
+        Resolved,
+        NeedServerState,
+        Failed,
+    }
+
+    private sealed class ChannelState(long channelId)
+    {
+        public long ChannelId { get; } = channelId;
+
+        public int Pts { get; set; }
+
+        public int AckPts { get; set; }
+
+        public bool Gap { get; set; }
+
+        public bool EpisodeOpen { get; set; }
+
+        public bool Broken { get; set; }
+
+        public bool RequiresReset { get; set; }
+
+        public bool BufferOverflow { get; set; }
+
+        public LinkedListNode<long>? LruNode { get; set; }
+
+        public Queue<UpdateEvent> Buffer { get; } = new();
+    }
+
+    private sealed class HandlerToken<TSub>(CancellationTokenSource stop,
+        TypedUpdateSubscription<TSub> subscription, Task pump) : IDisposable
+        where TSub : class
+    {
+        private int _disposed;
+
+        public void Dispose()
+        {
+            if (Interlocked.Exchange(ref _disposed, 1) != 0)
+                return;
+            try
+            {
+                stop.Cancel();
+                subscription.DisposeAsync().AsTask().GetAwaiter().GetResult();
+                pump.Wait();
+            }
+            finally
+            {
+                stop.Dispose();
+            }
+        }
+    }
+}

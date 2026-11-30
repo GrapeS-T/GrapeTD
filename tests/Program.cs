@@ -5,11 +5,18 @@ using GrapeTD.Tl;
 
 TlVectors.Run();
 CryptoVectors.Run();
+SrpVectors.Run();
 CheckServiceCodecs();
 CheckApiCodecs();
 ApiConfigVectors.Run();
+TypedSchemaVectors.Run();
+ClientPolicyVectors.Run();
 await TransportVectors.RunAsync();
-Console.WriteLine("TL, service, API, crypto and TCP Intermediate vectors passed.");
+await Socks5Vectors.RunAsync();
+await StorageVectors.RunAsync();
+await UpdateVectors.RunAsync();
+await RpcVectors.RunAsync();
+Console.WriteLine("TL, service, API, crypto, RPC, client policy, transport, storage and Updates vectors passed.");
 
 static void CheckServiceCodecs()
 {

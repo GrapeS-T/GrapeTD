@@ -1,0 +1,44 @@
+namespace GrapeTD.Updates;
+
+/// <summary>Engine policy and bounds.</summary>
+public sealed class UpdateEngineOptions
+{
+    /// <summary>Maximum buffered global events while the global sequence is in a gap.</summary>
+    public int GlobalLiveBufferCapacity { get; init; } = 256;
+
+    /// <summary>Maximum buffered events per channel while that channel is in a gap.</summary>
+    public int ChannelLiveBufferCapacity { get; init; } = 128;
+
+    /// <summary>Default queue bound for a subscription created without explicit options.</summary>
+    public int DefaultSubscriptionCapacity { get; init; } = 256;
+
+    /// <summary>Maximum channel sequences tracked at once; the oldest inactive one is evicted.</summary>
+    public int MaxTrackedChannels { get; init; } = 1_024;
+
+    /// <summary><c>limit</c> passed to <c>updates.getDifference</c>.</summary>
+    public int DifferenceSliceLimit { get; init; } = 100;
+
+    /// <summary>Number of newest messages requested when a channel history window is replaced.</summary>
+    public int ChannelHistoryLimit { get; init; } = 50;
+
+    /// <summary>Adopt a fresh <c>updates.getState</c> after a global <c>differenceTooLong</c>.</summary>
+    public bool AllowGlobalResetOnTooLong { get; init; } = true;
+
+    /// <summary>Allow explicitly abandoning a checkpoint after a fatal difference decode failure.</summary>
+    public bool AllowGlobalResetAfterDecodeFailure { get; init; }
+
+    /// <summary>Skip a channel whose difference cannot be applied, instead of blocking it forever.</summary>
+    public bool AllowChannelResetOnTooLong { get; init; } = true;
+
+    /// <summary>Applies a replacement window before catch-up. A failure leaves the channel requiring reset.</summary>
+    public Func<ChannelHistoryWindow, CancellationToken, ValueTask>? ApplyChannelHistoryWindowAsync { get; init; }
+
+    /// <summary>Pause before retrying a transient backend failure.</summary>
+    public TimeSpan RetryDelay { get; init; } = TimeSpan.FromSeconds(1);
+
+    /// <summary>Maximum peers kept in <see cref="UpdateEngine.CaptureCheckpoint"/>.</summary>
+    public int CheckpointPeerLimit { get; init; } = 10_000;
+
+    /// <summary>Clock for retry delays; defaults to <see cref="TimeProvider.System"/>.</summary>
+    public TimeProvider TimeProvider { get; init; } = TimeProvider.System;
+}

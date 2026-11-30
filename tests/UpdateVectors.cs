@@ -1,0 +1,693 @@
+using GrapeTD.Updates;
+
+namespace GrapeTD.Tests;
+
+/// <summary>
+/// Behavioral vectors for <see cref="UpdateEngine"/> and <see cref="PeerStore"/>. Each vector
+/// exercises one observable rule from the architecture: cursor independence, consumer
+/// acknowledgment, gap recovery, the two-stage channel reset, bounded state and the peer table.
+/// The backend is a scripted fake, so no network is involved.
+/// </summary>
+internal static class UpdateVectors
+{
+    private static readonly UpdateEngineOptions FastOptions = new()
+    {
+        RetryDelay = TimeSpan.Zero,
+        GlobalLiveBufferCapacity = 8,
+        ChannelLiveBufferCapacity = 8,
+        MaxTrackedChannels = 8,
+    };
+
+    internal static async Task RunAsync()
+    {
+        await FirstLoginSeedsFromServerStateAsync();
+        await AcknowledgmentAdvancesCheckpointOnlyAsync();
+        await GlobalGapRecoversThroughDifferenceAsync();
+        await GlobalTooLongAdoptsStateWithoutHistoryAsync();
+        await DecodeFailureFreezesCheckpointAsync();
+        await BrokenChannelDoesNotBlockOthersAsync();
+        await ChannelDifferenceDeliversMissedUpdatesAsync();
+        await ChannelTooLongRunsTwoStageResetAsync();
+        await SubscriptionOverflowRequiresResyncAsync();
+        await LiveUpdatesCoalesceAsync();
+        await CriticalEventsHaveIndependentCapacityAsync();
+        await TypedSubscriptionKeepsPayloadIdentityAsync();
+        await SignalGapScopesToTheNamedSequenceAsync();
+        await CombinedEnvelopeUsesSeqStartAsync();
+        await RestartReconcilesTrackedChannelsAsync();
+        await CheckpointRoundTripsThroughJsonAsync();
+        await PreStartUpdatesWaitForBaselineAsync();
+        await FailedFirstStartKeepsBufferedUpdatesAsync();
+        await CheckpointRecordsChannelGapAsync();
+        CheckPeerStoreMinAndBounds();
+    }
+
+    private static async Task FirstLoginSeedsFromServerStateAsync()
+    {
+        var backend = new FakeBackend { State = new GlobalCursors(10, 5, 3, 1000) };
+        await using var engine = new UpdateEngine(FastOptions, backend);
+        engine.Restore(null);
+        await engine.StartAsync();
+        Require(backend.StateCalls == 1, "First login must call updates.getState exactly once.");
+        Require(engine.State.Global == new GlobalCursors(10, 5, 3, 1000), "First login must adopt the server state.");
+        Require(engine.CaptureCheckpoint().Global == new GlobalCursors(10, 5, 3, 1000),
+            "The first-login base point is acknowledged by definition.");
+    }
+
+    private static async Task AcknowledgmentAdvancesCheckpointOnlyAsync()
+    {
+        var backend = new FakeBackend { State = new GlobalCursors(0, 0, 0, 0) };
+        await using var engine = new UpdateEngine(FastOptions, backend);
+        engine.Restore(null);
+        await engine.StartAsync();
+        var subscription = engine.Subscribe();
+
+        await engine.AcceptAsync(Envelope(UpdateEventOf("a", UpdateCursor.GlobalPts(1, 1))));
+        var delivered = await subscription.ReadAsync();
+        Require(ReferenceEquals(delivered.Payload, "a"), "Delivery must preserve payload identity.");
+
+        engine.Acknowledge(delivered);
+        Require(engine.CaptureCheckpoint().Global.Pts == 1, "Acknowledgment must move the checkpoint.");
+
+        // The checkpoint can never run ahead of what the engine actually applied.
+        engine.Acknowledge(UpdateCursor.GlobalPts(99, 1));
+        Require(engine.CaptureCheckpoint().Global.Pts == 1, "Acknowledgment must clamp to the engine point.");
+
+        // An unacknowledged live update stays out of the checkpoint.
+        await engine.AcceptAsync(Envelope(UpdateEventOf("b", UpdateCursor.GlobalPts(2, 1))));
+        Require(engine.State.Global.Pts == 2, "The engine point advances without an acknowledgment.");
+        Require(engine.CaptureCheckpoint().Global.Pts == 1, "The checkpoint stays behind until acknowledged.");
+    }
+
+    private static async Task GlobalGapRecoversThroughDifferenceAsync()
+    {
+        var backend = new FakeBackend { State = new GlobalCursors(0, 0, 0, 0) };
+        var server = new List<(int Pts, string Payload)> { (1, "x1"), (2, "x2"), (3, "x3") };
+        backend.Difference = from =>
+        {
+            var slice = server.Where(item => item.Pts > from.Pts).Take(1).ToList();
+            bool more = server.Any(item => item.Pts > (slice.Count == 0 ? from.Pts : slice[^1].Pts));
+            int next = slice.Count == 0 ? from.Pts : slice[^1].Pts;
+            return new GlobalDifferenceResult
+            {
+                Kind = more ? GlobalDifferenceKind.Slice : GlobalDifferenceKind.Final,
+                Envelope = Envelope(slice
+                    .Select(item => UpdateEventOf(item.Payload, UpdateCursor.GlobalPts(item.Pts, 1)))
+                    .ToArray()),
+                NextCursors = new GlobalCursors(next, 0, 0, 0),
+            };
+        };
+
+        var notices = new List<UpdateEngineNotice>();
+        await using var engine = new UpdateEngine(FastOptions, backend);
+        engine.Notice += notices.Add;
+        engine.Restore(null);
+        await engine.StartAsync();
+        var subscription = engine.Subscribe();
+
+        // pts 3 arrives first: 1..2 are missing, so it waits behind the difference.
+        await engine.AcceptAsync(Envelope(UpdateEventOf("x3", UpdateCursor.GlobalPts(3, 1))));
+        await engine.WhenSettledAsync();
+
+        Require(!engine.State.GlobalGap, "The gap must be closed after the difference finishes.");
+        Require(engine.State.Global.Pts == 3, "The difference plus the buffered update must reach pts 3.");
+        Require(notices.Count(n => n.Kind == UpdateNoticeKind.GapRecovered) == 1,
+            "GapRecovered must be reported once per episode.");
+        Require(subscription.PendingCount == 3, "Missing and buffered updates must be delivered exactly once.");
+        Require((string)(await subscription.ReadAsync()).Payload == "x1", "Delivery must start at the first missing pts.");
+        Require(backend.DifferenceCalls == 3, "Slices must be requested until the difference is final.");
+        Require(engine.CaptureCheckpoint().Global.Pts == 0, "Recovered updates stay unacknowledged until delivered.");
+    }
+
+    private static async Task GlobalTooLongAdoptsStateWithoutHistoryAsync()
+    {
+        var backend = new FakeBackend { State = new GlobalCursors(77, 7, 7, 7) };
+        backend.Difference = _ => new GlobalDifferenceResult
+        {
+            Kind = GlobalDifferenceKind.TooLong,
+            TooLongPts = 77,
+        };
+
+        var notices = new List<UpdateEngineNotice>();
+        await using var engine = new UpdateEngine(FastOptions, backend);
+        engine.Notice += notices.Add;
+        engine.Restore(new UpdateCheckpoint { Global = new GlobalCursors(1, 1, 1, 1) });
+        await engine.StartAsync();
+
+        Require(engine.State.Global.Pts == 77, "A too-long interval must adopt the server pts.");
+        Require(engine.CaptureCheckpoint().Global.Pts == 77, "A too-long interval is lost and acknowledged as such.");
+        Require(notices.Any(n => n.Kind == UpdateNoticeKind.GapRecovered), "A too-long interval still ends the gap episode.");
+    }
+
+    private static async Task DecodeFailureFreezesCheckpointAsync()
+    {
+        var backend = new FakeBackend { State = new GlobalCursors(0, 0, 0, 0) };
+        backend.Difference = _ => throw new UpdateDifferenceDecodeException("bad slice");
+        var notices = new List<UpdateEngineNotice>();
+
+        await using var engine = new UpdateEngine(FastOptions, backend);
+        engine.Notice += notices.Add;
+        engine.Restore(new UpdateCheckpoint { Global = new GlobalCursors(3, 3, 3, 3) });
+        await engine.StartAsync();
+
+        Require(engine.State.DifferenceDecodeFailed, "A decode failure must become engine state.");
+        Require(engine.CaptureCheckpoint().Global == new GlobalCursors(3, 3, 3, 3),
+            "A decode failure must not advance the acknowledged checkpoint.");
+        Require(notices.Any(n => n.Kind == UpdateNoticeKind.DifferenceDecodeFailed),
+            "A decode failure must be reported.");
+        Require(backend.DifferenceCalls == 1, "A decode failure must not be retried automatically.");
+        try
+        {
+            await engine.ResyncFromServerStateAsync();
+            throw new Exception("An unconfigured global reset was accepted.");
+        }
+        catch (InvalidOperationException) { }
+        backend.Difference = from => new GlobalDifferenceResult
+        {
+            Kind = GlobalDifferenceKind.Empty,
+            NextCursors = from == new GlobalCursors(3, 3, 3, 3) ? from : throw new Exception("Retry skipped the checkpoint."),
+        };
+        await engine.RetryGlobalDifferenceAsync();
+        Require(backend.DifferenceCalls == 2 && !engine.State.DifferenceDecodeFailed, "Explicit retry did not resume the old checkpoint.");
+    }
+
+    private static async Task BrokenChannelDoesNotBlockOthersAsync()
+    {
+        var backend = new FakeBackend { State = new GlobalCursors(0, 0, 0, 0) };
+        backend.Difference = _ => new GlobalDifferenceResult { Kind = GlobalDifferenceKind.Empty };
+        backend.ChannelDifference = (channelId, _) => channelId == 1
+            ? throw new PeerResolutionRequiredException(1, "no access hash")
+            : new ChannelDifferenceResult { Kind = ChannelDifferenceKind.Empty, NewPts = 10, Final = true };
+
+        var notices = new List<UpdateEngineNotice>();
+        await using var engine = new UpdateEngine(FastOptions, backend);
+        engine.Notice += notices.Add;
+        engine.Restore(new UpdateCheckpoint
+        {
+            Global = new GlobalCursors(0, 0, 0, 0),
+            ChannelPts = new Dictionary<long, int> { [1] = 5, [2] = 5 },
+            BrokenChannels = new HashSet<long> { 1 },
+        });
+        await engine.StartAsync();
+
+        Require(engine.State.BrokenChannels.Contains(1), "An unresolvable channel must stay broken.");
+        Require(engine.State.ChannelPts[2] == 10, "Other channels must recover independently.");
+        Require(notices.Any(n => n.Kind == UpdateNoticeKind.PeerResolutionRequired && n.ChannelId == 1),
+            "An unresolvable channel must ask for peer resolution.");
+    }
+
+    private static async Task ChannelDifferenceDeliversMissedUpdatesAsync()
+    {
+        var backend = new FakeBackend { State = new GlobalCursors(0, 0, 0, 0) };
+        backend.Difference = _ => new GlobalDifferenceResult { Kind = GlobalDifferenceKind.Empty };
+        backend.ChannelDifference = (channelId, pts) => new ChannelDifferenceResult
+        {
+            Kind = ChannelDifferenceKind.Full,
+            Final = true,
+            NewPts = 11,
+            Envelope = Envelope(
+                // The first entry is already covered by the local pts and must be dropped.
+                UpdateEventOf("old", UpdateCursor.ChannelPts(channelId, 10, 1)),
+                UpdateEventOf("new1", UpdateCursor.ChannelPts(channelId, 11, 1))),
+        };
+
+        await using var engine = new UpdateEngine(FastOptions, backend);
+        engine.Restore(null);
+        await engine.StartAsync();
+        var subscription = engine.Subscribe();
+
+        // Channel 9 is known at pts 10; a live event jumps to 12, so 11 is missing.
+        engine.SeedChannel(9, 10);
+        await engine.AcceptAsync(Envelope(UpdateEventOf("live", UpdateCursor.ChannelPts(9, 12, 1))));
+        await engine.WhenSettledAsync();
+
+        Require(engine.State.ChannelPts[9] == 12, "The buffered live event must extend the recovered point.");
+        Require(!engine.State.GlobalGap, "A channel gap must not open a global gap.");
+        Require(subscription.PendingCount == 2, "The missed update and the buffered live one must be delivered.");
+        Require((string)(await subscription.ReadAsync()).Payload == "new1",
+            "The difference must deliver the missed update before the buffered live one.");
+        Require((string)(await subscription.ReadAsync()).Payload == "live",
+            "The buffered live update must follow the difference.");
+    }
+
+    private static async Task ChannelTooLongRunsTwoStageResetAsync()
+    {
+        var backend = new FakeBackend { State = new GlobalCursors(0, 0, 0, 0) };
+        backend.Difference = _ => new GlobalDifferenceResult { Kind = GlobalDifferenceKind.Empty };
+        var order = new List<string>();
+        int requestedFrom = -1;
+        backend.ChannelDifference = (_, pts) =>
+        {
+            if (pts == 42)
+                order.Add("catch-up");
+            requestedFrom = pts;
+            return pts < 42
+                ? new ChannelDifferenceResult { Kind = ChannelDifferenceKind.TooLong }
+                : new ChannelDifferenceResult { Kind = ChannelDifferenceKind.Empty, NewPts = 50, Final = true };
+        };
+        backend.DialogPts = _ => { order.Add("dialog"); return 42; };
+        backend.ChannelHistory = channelId =>
+        {
+            order.Add("history");
+            return new ChannelHistoryWindow { Messages = ["m1"], ChannelId = channelId, Pts = 42 };
+        };
+
+        var notices = new List<UpdateEngineNotice>();
+        await using var engine = new UpdateEngine(new UpdateEngineOptions
+        {
+            ApplyChannelHistoryWindowAsync = (window, _) =>
+            {
+                Require(window.Pts == 42, "Applied history must use the dialog point, not the fetch completion point.");
+                order.Add("apply");
+                return ValueTask.CompletedTask;
+            },
+        }, backend);
+        engine.Notice += notices.Add;
+        engine.Restore(new UpdateCheckpoint
+        {
+            Global = new GlobalCursors(0, 0, 0, 0),
+            ChannelPts = new Dictionary<long, int> { [7] = 10 },
+        });
+        await engine.StartAsync();
+
+        Require(order.SequenceEqual(["dialog", "history", "apply", "catch-up"]), "Catch-up must wait for the replacement window to be applied.");
+        Require(requestedFrom == 42, "The difference must restart from the taken dialog pts.");
+        var replaced = notices.Single(n => n.Kind == UpdateNoticeKind.HistoryWindowReplaced);
+        Require(replaced.ChannelId == 7, "The history replacement must name its channel.");
+        var window = (ChannelHistoryWindow)replaced.Payload!;
+        Require((string)window.Messages[0] == "m1", "The replacement history window must carry the messages.");
+        Require(engine.State.ChannelPts[7] == 50, "The channel must catch up after the reset.");
+    }
+
+    private static async Task SubscriptionOverflowRequiresResyncAsync()
+    {
+        var backend = new FakeBackend { State = new GlobalCursors(0, 0, 0, 0) };
+        await using var engine = new UpdateEngine(FastOptions, backend);
+        engine.Restore(null);
+        await engine.StartAsync();
+        var subscription = engine.Subscribe(new UpdateSubscriptionOptions { Capacity = 1 });
+
+        for (int pts = 1; pts <= 3; pts++)
+            await engine.AcceptAsync(Envelope(UpdateEventOf("u" + pts, UpdateCursor.GlobalPts(pts, 1))));
+
+        Require(subscription.State == UpdateSubscriptionState.ResyncRequired,
+            "A normal overflow must become a persistent subscription state.");
+        Require(engine.State.RequiresResync, "The engine must report that resynchronization is required.");
+        engine.Acknowledge(UpdateCursor.GlobalPts(3, 1));
+        Require(engine.CaptureCheckpoint().Global.Pts == 0, "Dropped updates must never reach the checkpoint.");
+    }
+
+    private static async Task CriticalEventsHaveIndependentCapacityAsync()
+    {
+        var backend = new FakeBackend();
+        await using var engine = new UpdateEngine(FastOptions, backend);
+        await engine.StartAsync();
+        await using var subscription = engine.Subscribe(new UpdateSubscriptionOptions { Capacity = 1, LatencyCriticalCapacity = 1 });
+        await engine.AcceptAsync(new UpdatesEnvelope
+        {
+            Updates =
+            [
+                new() { Payload = "ordinary" },
+                new() { Payload = "priority", Category = UpdateCategory.LatencyCritical },
+                new() { Payload = "ordinary overflow" },
+                new() { Payload = "critical overflow", Category = UpdateCategory.LatencyCritical },
+            ],
+        });
+        Require(subscription.RequiresResync && subscription.LiveEventsLost, "One overload cleared the other overload state.");
+        Require(subscription.TryRead(out var first) && Equals(first.Payload, "priority"), "A regular event blocked a latency-critical event.");
+        Require(subscription.TryRead(out var second) && Equals(second.Payload, "ordinary"), "The ordinary queue did not keep its admitted event.");
+    }
+
+    private static async Task LiveUpdatesCoalesceAsync()
+    {
+        var backend = new FakeBackend { State = new GlobalCursors(0, 0, 0, 0) };
+        await using var engine = new UpdateEngine(FastOptions, backend);
+        engine.Restore(null);
+        await engine.StartAsync();
+        var subscription = engine.Subscribe();
+
+        await engine.AcceptAsync(Envelope(
+            new UpdateEvent { Payload = "typing1", Category = UpdateCategory.Live, CoalesceKey = 1 },
+            new UpdateEvent { Payload = "typing2", Category = UpdateCategory.Live, CoalesceKey = 1 }));
+
+        Require(subscription.PendingCount == 1, "Live updates with an equal key must collapse.");
+        var delivered = await subscription.ReadAsync();
+        Require(ReferenceEquals(delivered.Payload, "typing2"), "Coalescing must keep the newest payload.");
+        Require(delivered.CoalescedCount == 1, "Coalescing must report how many were skipped.");
+    }
+
+    private static async Task TypedSubscriptionKeepsPayloadIdentityAsync()
+    {
+        var backend = new FakeBackend { State = new GlobalCursors(0, 0, 0, 0) };
+        await using var engine = new UpdateEngine(FastOptions, backend);
+        engine.Restore(null);
+        await engine.StartAsync();
+
+        var payload = new TypedPayload(42);
+        await using var typed = engine.Subscribe<TypedPayload>();
+        await using var other = engine.Subscribe<OtherPayload>();
+
+        await engine.AcceptAsync(Envelope(
+            new UpdateEvent { Payload = payload },
+            new UpdateEvent { Payload = new OtherPayload() }));
+
+        var delivered = await typed.ReadAsync();
+        Require(ReferenceEquals(delivered.Payload, payload), "A typed subscription must hand over the decoded DTO itself.");
+        Require(typed.PendingCount == 0, "A typed subscription must not see other payload types.");
+        Require(other.PendingCount == 1, "A typed subscription must receive exactly its own payload type.");
+    }
+
+    private static async Task SignalGapScopesToTheNamedSequenceAsync()
+    {
+        var backend = new FakeBackend { State = new GlobalCursors(0, 0, 0, 0) };
+        int globalCalls = 0;
+        backend.Difference = _ =>
+        {
+            globalCalls++;
+            return new GlobalDifferenceResult { Kind = GlobalDifferenceKind.Empty };
+        };
+        backend.ChannelDifference = (channelId, pts) => new ChannelDifferenceResult
+        {
+            Kind = ChannelDifferenceKind.Empty,
+            NewPts = channelId == 3 ? 9 : pts,
+            Final = true,
+        };
+
+        await using var engine = new UpdateEngine(FastOptions, backend);
+        engine.Restore(null);
+        await engine.StartAsync();
+        var subscription = engine.Subscribe();
+
+        // updateChannelTooLong for channel 3: only that channel reconciles.
+        engine.SignalGap(3);
+        await engine.WhenSettledAsync();
+        Require(engine.State.ChannelPts[3] == 9, "SignalGap(channel) must reconcile that channel.");
+        Require(!engine.State.GlobalGap, "A channel gap must not open a global gap.");
+        Require(globalCalls == 0, "A channel gap must not call the global difference.");
+
+        // A global gap must not stop channel delivery.
+        engine.SignalGap();
+        await engine.AcceptAsync(Envelope(UpdateEventOf("ch", UpdateCursor.ChannelPts(5, 1, 1))));
+        Require(subscription.PendingCount == 1, "Channel updates must flow while the global gap is open.");
+        Require(engine.State.ChannelPts[5] == 1, "Channel pts must advance during a global gap.");
+        await engine.WhenSettledAsync();
+        Require(!engine.State.GlobalGap, "The global gap must close.");
+        Require(engine.State.ChannelPts[5] == 1, "Global recovery must not disturb channel state.");
+    }
+
+    private static async Task CombinedEnvelopeUsesSeqStartAsync()
+    {
+        var backend = new FakeBackend { State = new GlobalCursors(0, 0, 0, 0) };
+        backend.Difference = _ => new GlobalDifferenceResult { Kind = GlobalDifferenceKind.Empty };
+        var notices = new List<UpdateEngineNotice>();
+        await using var engine = new UpdateEngine(FastOptions, backend);
+        engine.Notice += notices.Add;
+        engine.Restore(new UpdateCheckpoint { Global = new GlobalCursors(0, 0, 0, 0) });
+        await engine.StartAsync();
+        var subscription = engine.Subscribe();
+
+        // updatesCombined covering sequence numbers 1..2 is contiguous.
+        await engine.AcceptAsync(new UpdatesEnvelope
+        {
+            SeqStart = 1,
+            Seq = 2,
+            Updates = [new UpdateEvent { Payload = "a" }, new UpdateEvent { Payload = "b" }],
+        });
+        Require(engine.State.Global.Seq == 2, "A combined container must advance seq to its last number.");
+        Require(subscription.PendingCount == 2, "Unscoped container updates must be delivered.");
+        backend.Difference = from => new GlobalDifferenceResult
+        {
+            Kind = GlobalDifferenceKind.Empty,
+            NextCursors = new GlobalCursors(from.Pts, from.Qts, 4, 10),
+        };
+
+        // seq_start 5 after seq 2 leaves 3..4 missing.
+        await engine.AcceptAsync(new UpdatesEnvelope
+        {
+            SeqStart = 5,
+            Seq = 6,
+            Updates = [new UpdateEvent { Payload = "c" }],
+        });
+        Require(engine.State.GlobalGap, "A gap before seq_start must be detected.");
+        await engine.WhenSettledAsync();
+        Require(notices.Any(n => n.Kind == UpdateNoticeKind.GapRecovered), "The combined-container gap must recover.");
+        Require(subscription.PendingCount == 3 && engine.State.Global.Seq == 6,
+            "The buffered container and its outer sequence must be replayed after recovery.");
+    }
+
+    private static async Task RestartReconcilesTrackedChannelsAsync()
+    {
+        var backend = new FakeBackend { State = new GlobalCursors(0, 0, 0, 0) };
+        backend.Difference = _ => new GlobalDifferenceResult { Kind = GlobalDifferenceKind.Empty };
+        backend.ChannelDifference = (_, _) => new ChannelDifferenceResult
+        {
+            Kind = ChannelDifferenceKind.Empty,
+            NewPts = 12,
+            Final = true,
+        };
+
+        var peers = new PeerStore(null, "authorization");
+        peers.Put(new PeerRecord { Kind = PeerKind.Channel, Id = 4, AccessHash = 44 });
+
+        await using var engine = new UpdateEngine(FastOptions, backend, peers);
+        engine.Restore(new UpdateCheckpoint
+        {
+            Global = new GlobalCursors(3, 3, 3, 3),
+            ChannelPts = new Dictionary<long, int> { [4] = 2 },
+            BrokenChannels = new HashSet<long> { 4 },
+        });
+        await engine.StartAsync();
+
+        Require(!engine.State.BrokenChannels.Contains(4),
+            "A channel must be retried once its access hash is known.");
+        Require(engine.State.ChannelPts[4] == 12, "A restored channel must reconcile on restart.");
+    }
+
+    private static async Task CheckpointRoundTripsThroughJsonAsync()
+    {
+        var backend = new FakeBackend { State = new GlobalCursors(0, 0, 0, 0) };
+        await using var engine = new UpdateEngine(FastOptions, backend);
+        engine.Restore(null);
+        await engine.StartAsync();
+        var subscription = engine.Subscribe();
+        engine.SeedChannel(4, 2);
+        await engine.AcceptAsync(new UpdatesEnvelope
+        {
+            Updates =
+            [
+                UpdateEventOf("a", UpdateCursor.GlobalPts(1, 1)),
+                UpdateEventOf("c", UpdateCursor.ChannelPts(4, 3, 1)),
+            ],
+        });
+        engine.Acknowledge(await subscription.ReadAsync());
+        engine.Acknowledge(await subscription.ReadAsync());
+
+        var captured = engine.CaptureCheckpoint();
+        byte[] json = System.Text.Json.JsonSerializer.SerializeToUtf8Bytes(captured);
+        var imported = System.Text.Json.JsonSerializer.Deserialize<UpdateCheckpoint>(json)!;
+
+        Require(imported.Global == captured.Global, "The checkpoint must round-trip its global cursors.");
+        Require(imported.ChannelPts[4] == 3, "The checkpoint must round-trip channel points.");
+
+        var replay = new FakeBackend { State = new GlobalCursors(0, 0, 0, 0) };
+        replay.Difference = _ => new GlobalDifferenceResult { Kind = GlobalDifferenceKind.Empty };
+        replay.ChannelDifference = (_, _) => new ChannelDifferenceResult
+        {
+            Kind = ChannelDifferenceKind.Empty,
+            NewPts = 3,
+            Final = true,
+        };
+        await using var restored = new UpdateEngine(FastOptions, replay);
+        restored.Restore(imported);
+        Require(restored.State.Global.Pts == 1 && restored.State.ChannelPts[4] == 3,
+            "A checkpoint imported from the snapshot must restore both cursor sets.");
+    }
+
+    private static async Task PreStartUpdatesWaitForBaselineAsync()
+    {
+        var backend = new FakeBackend { State = new GlobalCursors(0, 0, 0, 0) };
+        await using var engine = new UpdateEngine(FastOptions, backend);
+        engine.Restore(null);
+        var subscription = engine.Subscribe();
+
+        // The baseline is not known yet: nothing may be dropped or compared against zero.
+        await engine.AcceptAsync(Envelope(UpdateEventOf("early", UpdateCursor.GlobalPts(1, 1))));
+        Require(subscription.PendingCount == 0, "An update accepted before the baseline must wait.");
+        Require(engine.State.Global.Pts == 0, "No cursor may move before the baseline exists.");
+        Require(!engine.State.GlobalGap, "Waiting for the baseline is not a gap.");
+
+        await engine.StartAsync();
+        Require(subscription.PendingCount == 1, "The buffered update must be delivered once the baseline exists.");
+        Require(engine.State.Global.Pts == 1, "The buffered update must be applied against the baseline.");
+        Require(!engine.State.GlobalGap, "A contiguous buffered update must not open a gap.");
+    }
+
+    private static async Task FailedFirstStartKeepsBufferedUpdatesAsync()
+    {
+        var backend = new FakeBackend { State = new GlobalCursors(0, 0, 0, 0) };
+        bool fail = true;
+        backend.StateFailure = () => fail ? new IOException("transient") : null;
+
+        await using var engine = new UpdateEngine(FastOptions, backend);
+        engine.Restore(null);
+        var subscription = engine.Subscribe();
+        await engine.AcceptAsync(Envelope(UpdateEventOf("early", UpdateCursor.GlobalPts(1, 1))));
+
+        await ThrowsAsync<IOException>(() => engine.StartAsync());
+        Require(subscription.PendingCount == 0, "A failed start must not release buffered updates.");
+        Require(engine.State.Global.Pts == 0, "A failed start must not move the cursor.");
+
+        fail = false;
+        await engine.StartAsync();
+        Require(subscription.PendingCount == 1, "Retrying the start must apply the buffered update.");
+        Require(engine.State.Global.Pts == 1, "The retried start must establish the baseline and apply the buffer.");
+        Require(backend.StateCalls == 2, "A failed start must be retried against the server.");
+    }
+
+    private static async Task CheckpointRecordsChannelGapAsync()
+    {
+        var backend = new FakeBackend { State = new GlobalCursors(0, 0, 0, 0) };
+        backend.ChannelDifference = (channelId, _) => throw new PeerResolutionRequiredException(channelId, "no hash");
+
+        await using var engine = new UpdateEngine(FastOptions, backend);
+        engine.Restore(new UpdateCheckpoint
+        {
+            Global = new GlobalCursors(0, 0, 0, 0),
+            ChannelPts = new Dictionary<long, int> { [6] = 4 },
+        });
+        await engine.StartAsync();
+
+        var checkpoint = engine.CaptureCheckpoint();
+        Require(checkpoint.BrokenChannels.Contains(6), "The checkpoint must keep the channel's broken reason.");
+        Require(checkpoint.ChannelsInGap.Contains(6), "The checkpoint must keep the channel's gap reason.");
+
+        var replay = new FakeBackend { State = new GlobalCursors(0, 0, 0, 0) };
+        replay.Difference = _ => new GlobalDifferenceResult { Kind = GlobalDifferenceKind.Empty };
+        replay.ChannelDifference = (_, _) => new ChannelDifferenceResult
+        {
+            Kind = ChannelDifferenceKind.Empty,
+            NewPts = 9,
+            Final = true,
+        };
+        var peers = new PeerStore(null, "authorization");
+        peers.Put(new PeerRecord { Kind = PeerKind.Channel, Id = 6, AccessHash = 66 });
+        await using var restored = new UpdateEngine(FastOptions, replay, peers);
+        restored.Restore(checkpoint);
+        Require(restored.State.ChannelsInGap.Contains(6) && restored.State.BrokenChannels.Contains(6),
+            "A restored checkpoint must keep the exact channel recovery reason.");
+        await restored.StartAsync();
+        Require(restored.State.ChannelPts[6] == 9, "The restored channel must reconcile once its hash is known.");
+    }
+
+    private static void CheckPeerStoreMinAndBounds()
+    {
+        var store = new PeerStore(new PeerStoreOptions { MaxEntries = 2, MaxMessageContexts = 2 }, "authorization");
+
+        store.Put(new PeerRecord { Kind = PeerKind.User, Id = 1, AccessHash = 111 });
+        store.Put(new PeerRecord { Kind = PeerKind.User, Id = 1, Min = true, Username = "u" });
+        Require(store.TryGetFull(new PeerKey(PeerKind.User, 1), out long hash) && hash == 111,
+            "A min record must not erase a full access hash.");
+        Require(store.TryGet(new PeerKey(PeerKind.User, 1), out var merged) && merged.Username == "u",
+            "A min record may still refresh a missing username.");
+
+        store.Put(PeerRecord.MinOf(PeerKind.Channel, 5, "minonly"));
+        Require(store.TryGet(new PeerKey(PeerKind.Channel, 5), out var minOnly) && minOnly.Min && !minOnly.HasAccessHash,
+            "A min-only record keeps no access hash.");
+        Require(!store.TryGetFull(new PeerKey(PeerKind.Channel, 5), out _),
+            "A min-only record is not resolvable.");
+
+        store.Put(new PeerRecord { Kind = PeerKind.User, Id = 2, AccessHash = 222 });
+        store.Put(new PeerRecord { Kind = PeerKind.User, Id = 3, AccessHash = 333 });
+        Require(store.Count == 2, "The peer table must stay bounded.");
+        Require(!store.TryGet(new PeerKey(PeerKind.User, 1), out _), "The least recently used peer must be evicted.");
+
+        var containing = new PeerKey(PeerKind.Chat, 77);
+        store.PutMessageContext(containing, 9, new PeerKey(PeerKind.User, 3));
+        Require(store.TryGetMessageContext(containing, 9, out var target) && target.Id == 3,
+            "A message context is keyed by the containing peer and the message id.");
+        Require(!store.TryGetMessageContext(new PeerKey(PeerKind.Chat, 78), 9, out _),
+            "The same message id in another peer is a different context.");
+        store.PutMessageContext(new PeerKey(PeerKind.Chat, 78), 10);
+        store.PutMessageContext(new PeerKey(PeerKind.Chat, 79), 11);
+        Require(store.MessageContextCount == 2, "Message contexts must stay bounded.");
+        Require(!store.TryGetMessageContext(containing, 9, out _), "The oldest message context must be evicted.");
+    }
+
+    private static UpdatesEnvelope Envelope(params UpdateEvent[] updates) => new() { Updates = updates };
+
+    private static UpdateEvent UpdateEventOf(object payload, UpdateCursor cursor) =>
+        new() { Payload = payload, Cursor = cursor };
+
+    private static async Task ThrowsAsync<TException>(Func<Task> action)
+        where TException : Exception
+    {
+        try
+        {
+            await action();
+        }
+        catch (TException)
+        {
+            return;
+        }
+        throw new Exception($"Expected {typeof(TException).Name}.");
+    }
+
+    private static void Require(bool condition, string message)
+    {
+        if (!condition)
+            throw new Exception(message);
+    }
+
+    private sealed record TypedPayload(int Value);
+
+    private sealed record OtherPayload;
+
+    /// <summary>Scripted account adapter: every call is answered from a delegate.</summary>
+    private sealed class FakeBackend : IUpdateBackend
+    {
+        public GlobalCursors State = GlobalCursors.Empty;
+
+        public Func<GlobalCursors, GlobalDifferenceResult> Difference { get; set; } =
+            _ => new GlobalDifferenceResult { Kind = GlobalDifferenceKind.Empty };
+
+        public Func<long, int, ChannelDifferenceResult> ChannelDifference { get; set; } =
+            (_, pts) => new ChannelDifferenceResult { Kind = ChannelDifferenceKind.Empty, NewPts = pts, Final = true };
+
+        public Func<long, int?> DialogPts { get; set; } = _ => null;
+
+        public Func<long, ChannelHistoryWindow> ChannelHistory { get; set; } =
+            channelId => new ChannelHistoryWindow { Messages = [], ChannelId = channelId };
+
+        public Func<Exception?> StateFailure { get; set; } = () => null;
+
+        public int StateCalls { get; private set; }
+
+        public int DifferenceCalls { get; private set; }
+
+        public ValueTask<GlobalCursors> GetStateAsync(CancellationToken cancellationToken)
+        {
+            StateCalls++;
+            if (StateFailure() is { } failure)
+                return ValueTask.FromException<GlobalCursors>(failure);
+            return ValueTask.FromResult(State);
+        }
+
+        public ValueTask<GlobalDifferenceResult> GetDifferenceAsync(GlobalCursors from, int limit,
+            CancellationToken cancellationToken)
+        {
+            DifferenceCalls++;
+            return ValueTask.FromResult(Difference(from));
+        }
+
+        public ValueTask<ChannelDifferenceResult> GetChannelDifferenceAsync(long channelId, int pts, int limit,
+            CancellationToken cancellationToken) =>
+            ValueTask.FromResult(ChannelDifference(channelId, pts));
+
+        public ValueTask<int?> GetChannelDialogPtsAsync(long channelId, CancellationToken cancellationToken) =>
+            ValueTask.FromResult(DialogPts(channelId));
+
+        public ValueTask<ChannelHistoryWindow> GetChannelHistoryAsync(long channelId, int limit,
+            CancellationToken cancellationToken) =>
+            ValueTask.FromResult(ChannelHistory(channelId));
+    }
+}

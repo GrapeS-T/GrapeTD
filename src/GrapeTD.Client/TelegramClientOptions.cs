@@ -1,0 +1,28 @@
+using System.Net;
+using GrapeTD.Transport;
+using GrapeTD.Storage;
+
+namespace GrapeTD.Client;
+
+/// <summary>Settings for one Telegram account and one production or test environment.</summary>
+public sealed class TelegramClientOptions
+{
+    public required ClientProfile Profile { get; init; }
+    public required IReadOnlyDictionary<int, IPEndPoint> BootstrapEndpoints { get; init; }
+    public required int BootstrapDcId { get; init; }
+    /// <summary>Optional mandatory proxy policy. The returned route must target the supplied endpoint.</summary>
+    public Func<IPEndPoint, TransportRoute>? RouteFactory { get; init; }
+    public ISessionStore SessionStore { get; init; } = new InMemorySessionStore();
+    /// <summary>Required for durable storage. Use a distinct, externally held wrapping key.</summary>
+    public ISessionKeyProtector? SessionKeyProtector { get; init; }
+    public TimeSpan SnapshotInterval { get; init; } = TimeSpan.FromSeconds(30);
+    public TimeSpan ShutdownTimeout { get; init; } = TimeSpan.FromSeconds(15);
+    public bool AllowGlobalUpdateReset { get; init; }
+    public Func<GrapeTD.Updates.ChannelHistoryWindow, CancellationToken, ValueTask>? ApplyChannelHistoryWindowAsync { get; init; }
+    public bool TestMode { get; init; }
+    public bool PreferIpv6 { get; init; }
+    public TimeSpan DefaultTimeout { get; init; } = TimeSpan.FromSeconds(30);
+    public TimeSpan MaximumFloodWait { get; init; } = TimeSpan.FromSeconds(60);
+    public TimeProvider TimeProvider { get; init; } = TimeProvider.System;
+    public int PeerCapacity { get; init; } = 100_000;
+}

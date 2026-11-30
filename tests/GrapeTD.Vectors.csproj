@@ -4,6 +4,7 @@
   </PropertyGroup>
   <ItemGroup>
     <ProjectReference Include="../src/GrapeTD.Api.Schema/GrapeTD.Api.Schema.csproj" />
+    <ProjectReference Include="../src/GrapeTD.Client/GrapeTD.Client.csproj" />
     <ProjectReference Include="../src/GrapeTD.MtProto/GrapeTD.MtProto.csproj" />
   </ItemGroup>
 </Project>

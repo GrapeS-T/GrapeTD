@@ -13,24 +13,40 @@ public sealed partial class RawAccountClient
 {
     private void ObservePeers(object? result)
     {
+        if (result is IApiResultPeers peers)
+            MergePeers(peers.Users, peers.Chats);
         switch (result)
         {
             case AuthAuthorization value: MergeUser(value.User); break;
             case AuthSentCodeSuccess { Authorization: AuthAuthorization value }: MergeUser(value.User); break;
-            case GrapeTD.Api.Schema.Updates value: MergePeers(value.Users, value.Chats); break;
-            case UpdatesCombined value: MergePeers(value.Users, value.Chats); break;
-            case ContactsResolvedPeer value: MergePeers(value.Users, value.Chats); break;
-            case MessagesPeerDialogs value: MergePeers(value.Users, value.Chats); break;
-            case MessagesDialogs value: MergePeers(value.Users, value.Chats); break;
-            case MessagesDialogsSlice value: MergePeers(value.Users, value.Chats); break;
-            case MessagesMessages value: MergePeers(value.Users, value.Chats); MergeMessageContexts(value.Messages); break;
-            case MessagesMessagesSlice value: MergePeers(value.Users, value.Chats); MergeMessageContexts(value.Messages); break;
-            case MessagesChannelMessages value: MergePeers(value.Users, value.Chats); MergeMessageContexts(value.Messages); break;
-            case UpdatesDifference value: MergePeers(value.Users, value.Chats); break;
-            case UpdatesDifferenceSlice value: MergePeers(value.Users, value.Chats); break;
-            case UpdatesChannelDifference value: MergePeers(value.Users, value.Chats); break;
-            case UpdatesChannelDifferenceTooLong value: MergePeers(value.Users, value.Chats); break;
+            case AuthLoginTokenSuccess { Authorization: AuthAuthorization value }: MergeUser(value.User); break;
+            case AccountEmailVerifiedLogin { SentCode: AuthSentCodeSuccess { Authorization: AuthAuthorization value } }:
+                MergeUser(value.User);
+                break;
+            case UserBase value: MergeUser(value); break;
+            case UserBase[] users:
+                foreach (var user in users)
+                    MergeUser(user);
+                break;
+            case ChatBase value: MergeChat(value); break;
+            case MessagesPeerDialogs value: SeedDialogChannels(value.Dialogs); MergeMessageContexts(value.Messages); break;
+            case MessagesDialogs value: SeedDialogChannels(value.Dialogs); MergeMessageContexts(value.Messages); break;
+            case MessagesDialogsSlice value: SeedDialogChannels(value.Dialogs); MergeMessageContexts(value.Messages); break;
+            case MessagesMessages value: MergeMessageContexts(value.Messages); break;
+            case MessagesMessagesSlice value: MergeMessageContexts(value.Messages); break;
+            case MessagesChannelMessages value: MergeMessageContexts(value.Messages); break;
+            case UpdatesDifference value: MergeMessageContexts(value.NewMessages); break;
+            case UpdatesDifferenceSlice value: MergeMessageContexts(value.NewMessages); break;
+            case UpdatesChannelDifference value: MergeMessageContexts(value.NewMessages); break;
+            case UpdatesChannelDifferenceTooLong value: MergeMessageContexts(value.Messages); break;
         }
+    }
+
+    private void SeedDialogChannels(DialogBase[] dialogs)
+    {
+        foreach (var item in dialogs)
+            if (item is Dialog { Peer: PeerChannel channel, Pts: int pts })
+                _updates.SeedChannel(channel.ChannelId, pts);
     }
 
     private void MergeMessageContexts(MessageBase[] messages)
@@ -41,29 +57,47 @@ public sealed partial class RawAccountClient
 
     private void MergeUser(UserBase user)
     {
-        if (user is User value)
-            _peers.Put(new() { Kind = PeerKind.User, Id = value.Id, AccessHash = value.AccessHash.GetValueOrDefault(), Min = value.Min, Username = value.Username });
+        switch (user)
+        {
+            case User { Deleted: true } deleted:
+                _peers.Remove(new(PeerKind.User, deleted.Id));
+                break;
+            case User value:
+                _peers.Put(new() { Kind = PeerKind.User, Id = value.Id, AccessHash = value.AccessHash.GetValueOrDefault(), Min = value.Min, Username = value.Username });
+                break;
+        }
     }
 
-    private void MergePeers(UserBase[] users, ChatBase[] chats)
+    private void MergePeers(ReadOnlySpan<UserBase> users, ReadOnlySpan<ChatBase> chats)
     {
         foreach (var user in users)
             MergeUser(user);
         foreach (var chat in chats)
+            MergeChat(chat);
+    }
+
+    private void MergeChat(ChatBase chat)
+    {
+        switch (chat)
         {
-            switch (chat)
-            {
-                case Chat value:
-                    _peers.Put(new() { Kind = PeerKind.Chat, Id = value.Id });
-                    break;
-                case Channel value:
-                    _peers.Put(new() { Kind = PeerKind.Channel, Id = value.Id, AccessHash = value.AccessHash.GetValueOrDefault(), Min = value.Min, Username = value.Username });
-                    break;
-                case ChannelForbidden value:
-                    _peers.Put(new() { Kind = PeerKind.Channel, Id = value.Id, AccessHash = value.AccessHash });
-                    break;
-            }
+            case Chat value:
+                _peers.Put(new() { Kind = PeerKind.Chat, Id = value.Id });
+                break;
+            case ChatForbidden value:
+                _peers.Remove(new(PeerKind.Chat, value.Id));
+                break;
+            case Channel value:
+                _peers.Put(new() { Kind = PeerKind.Channel, Id = value.Id, AccessHash = value.AccessHash.GetValueOrDefault(), Min = value.Min, Username = value.Username });
+                break;
+            case ChannelForbidden value:
+                _peers.Remove(new(PeerKind.Channel, value.Id));
+                break;
         }
+    }
+
+    internal void InvalidatePeerAccessHash(PeerKey key, long accessHash)
+    {
+        _peers.InvalidateAccessHash(key, accessHash);
     }
 
     internal bool TryResolvePeer(PeerKey peer, out InputPeerBase result)

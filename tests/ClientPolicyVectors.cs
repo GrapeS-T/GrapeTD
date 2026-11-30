@@ -31,6 +31,8 @@ internal static class ClientPolicyVectors
         Require(RpcErrorNames.TryMigration("PHONE_MIGRATE_2", out int dc, out bool home) && dc == 2 && home, "Phone migration did not move home.");
         Require(RpcErrorNames.TryMigration("FILE_MIGRATE_3", out dc, out home) && dc == 3 && !home, "File migration moved home.");
         Require(!RpcErrorNames.TryFloodWait("FLOOD_WAIT_61_extra", out _), "Invalid flood error was treated as a wait.");
+        Require(DcDirectory.HandshakeDcId(2, testMode: false) == 2 &&
+            DcDirectory.HandshakeDcId(2, testMode: true) == 10002, "Handshake DC id ignored the test-mode offset.");
         CheckDcDirectory();
     }
 
@@ -49,9 +51,27 @@ internal static class ClientPolicyVectors
                 new() { Id = 1, Port = 443, IpAddress = "2001:db8::1", Ipv6 = true, MediaOnly = true },
                 new() { Id = 1, Port = 443, IpAddress = "2001:db8::2", Ipv6 = true, Secret = [1] },
                 new() { Id = 1, Port = 443, IpAddress = "2001:db8::3", Ipv6 = true },
+                new() { Id = 2, Port = 443, IpAddress = "192.0.2.3" },
             ],
         }, testMode: false, preferIpv6: false);
         Require(routes.Resolve(1).Address.Equals(IPAddress.Parse("2001:db8::3")), "Incompatible or lower-priority endpoint won DC selection.");
+        Require(routes.ResolveMedia(1).Address.Equals(IPAddress.Parse("2001:db8::1")), "A media-only endpoint did not win the media route.");
+        Require(routes.ResolveMedia(2).Address.Equals(IPAddress.Parse("192.0.2.3")), "A DC without a media-only endpoint did not fall back to its ordinary route.");
+        try
+        {
+            _ = routes.ResolveCdn(1);
+            throw new Exception("A CDN route fell back to an ordinary endpoint.");
+        }
+        catch (InvalidOperationException)
+        {
+        }
+        routes.ApplyOptions([new() { Id = 1, Port = 443, IpAddress = "198.51.100.7", Cdn = true }], preferIpv6: false);
+        Require(routes.ResolveCdn(1).Address.Equals(IPAddress.Parse("198.51.100.7")), "An incremental CDN option was not applied.");
+        Require(routes.Resolve(1).Address.Equals(IPAddress.Parse("2001:db8::3")), "A CDN option replaced the ordinary route.");
+        routes.ApplyOptions([new() { Id = 2, Port = 443, IpAddress = "2001:db8::9", Ipv6 = true }], preferIpv6: true);
+        Require(routes.Resolve(2).Address.Equals(IPAddress.Parse("2001:db8::9")), "An incremental IPv6 option did not replace the IPv4 route.");
+        routes.ApplyOptions([new() { Id = 2, Port = 443, IpAddress = "2001:db8::10", Ipv6 = true }], preferIpv6: false);
+        Require(routes.Resolve(2).Address.Equals(IPAddress.Parse("2001:db8::10")), "A newer option of the same family did not win.");
     }
 
     private static void Require(bool condition, string message)

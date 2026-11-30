@@ -1,15 +1,32 @@
 namespace GrapeTD.Client;
 
-/// <summary>Shares a single initialization per data center without letting one waiting call cancel it.</summary>
-internal sealed class AccountSessions<TSession>(Func<int, CancellationToken, ValueTask<TSession>> initialize)
+/// <summary>Identifies one Telegram data-center connection by its role.</summary>
+internal enum DcRole
+{
+    /// <summary>The home or a migrated ordinary DC connection.</summary>
+    Ordinary,
+    /// <summary>A file or media connection; it may use a media-only endpoint.</summary>
+    Media,
+    /// <summary>A CDN connection with its own authorization key and no account authorization.</summary>
+    Cdn,
+}
+
+/// <summary>One session slot: a raw DC id plus the connection role.</summary>
+internal readonly record struct SessionKey(int DcId, DcRole Role);
+
+/// <summary>Shares a single initialization per session key without letting one waiting call cancel it.</summary>
+internal sealed class AccountSessions<TSession>(Func<SessionKey, CancellationToken, ValueTask<TSession>> initialize)
     : IAsyncDisposable where TSession : IAsyncDisposable
 {
     private readonly Lock _sync = new();
-    private readonly Dictionary<int, Task<TSession>> _sessions = [];
+    private readonly Dictionary<SessionKey, Task<TSession>> _sessions = [];
     private readonly CancellationTokenSource _lifetime = new();
     private bool _disposed;
 
-    internal async ValueTask<TSession> GetAsync(int dcId, CancellationToken cancellationToken)
+    internal ValueTask<TSession> GetAsync(int dcId, CancellationToken cancellationToken) =>
+        GetAsync(new SessionKey(dcId, DcRole.Ordinary), cancellationToken);
+
+    internal async ValueTask<TSession> GetAsync(SessionKey key, CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
         TaskCompletionSource<TSession>? source = null;
@@ -17,23 +34,43 @@ internal sealed class AccountSessions<TSession>(Func<int, CancellationToken, Val
         lock (_sync)
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
-            if (!_sessions.TryGetValue(dcId, out result!))
+            if (!_sessions.TryGetValue(key, out result!))
             {
                 source = new(TaskCreationOptions.RunContinuationsAsynchronously);
                 result = source.Task;
-                _sessions.Add(dcId, result);
+                _sessions.Add(key, result);
             }
         }
         if (source is not null)
-            _ = InitializeAsync(dcId, source);
+            _ = InitializeAsync(key, source);
         return await result.WaitAsync(cancellationToken).ConfigureAwait(false);
     }
 
-    private async Task InitializeAsync(int dcId, TaskCompletionSource<TSession> source)
+    /// <summary>Drops one session slot so the next call establishes a fresh session and key.</summary>
+    internal async ValueTask ForgetAsync(SessionKey key)
+    {
+        Task<TSession>? task;
+        lock (_sync)
+        {
+            if (_disposed || !_sessions.Remove(key, out task))
+                return;
+        }
+        try
+        {
+            TSession session = await task.ConfigureAwait(false);
+            await session.DisposeAsync().ConfigureAwait(false);
+        }
+        catch
+        {
+            // Initialization failed or the session was already unusable; the slot is gone either way.
+        }
+    }
+
+    private async Task InitializeAsync(SessionKey key, TaskCompletionSource<TSession> source)
     {
         try
         {
-            source.SetResult(await initialize(dcId, _lifetime.Token).ConfigureAwait(false));
+            source.SetResult(await initialize(key, _lifetime.Token).ConfigureAwait(false));
         }
         catch (Exception error)
         {
@@ -41,7 +78,7 @@ internal sealed class AccountSessions<TSession>(Func<int, CancellationToken, Val
             {
                 source.SetException(error);
                 _ = source.Task.Exception; // Initialization can outlive all current waiters.
-                _sessions.Remove(dcId);
+                _sessions.Remove(key);
             }
         }
     }

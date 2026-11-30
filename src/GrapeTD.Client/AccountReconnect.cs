@@ -9,16 +9,16 @@ public sealed partial class RawAccountClient
     private readonly List<Task> _reconnectLoops = [];
     private bool _reconnectClosing;
 
-    private void MonitorLink(int dcId, MtSession session)
+    private void MonitorLink(int dcId, MtSession session, bool signalUpdates)
     {
         lock (_reconnectGate)
         {
             if (!_reconnectClosing)
-                _reconnectLoops.Add(RunReconnectAsync(dcId, session, _reconnectStop.Token));
+                _reconnectLoops.Add(RunReconnectAsync(dcId, session, signalUpdates, _reconnectStop.Token));
         }
     }
 
-    private async Task RunReconnectAsync(int dcId, MtSession session, CancellationToken ct)
+    private async Task RunReconnectAsync(int dcId, MtSession session, bool signalUpdates, CancellationToken ct)
     {
         try
         {
@@ -37,7 +37,7 @@ public sealed partial class RawAccountClient
                     using var stop = CancellationTokenSource.CreateLinkedTokenSource(ct, deadline.Token);
                     await session.ReconnectAsync(stop.Token).ConfigureAwait(false);
                     delay = TimeSpan.FromMilliseconds(250);
-                    if (IsAuthorizedOn(dcId) && dcId == HomeDcId)
+                    if (signalUpdates && IsAuthorizedOn(dcId) && dcId == HomeDcId)
                         _updates.SignalGap();
                 }
                 catch (Exception error) when (!ct.IsCancellationRequested && error is IOException or InvalidDataException or

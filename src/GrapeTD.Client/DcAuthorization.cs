@@ -10,10 +10,22 @@ public sealed partial class RawAccountClient
     private readonly Lock _authorizedGate = new();
     private readonly HashSet<int> _authorizedDcs = [];
 
+    /// <summary>Whether the current home DC holds a Telegram user authorization.</summary>
+    public bool IsAuthorized => IsAuthorizedOn(HomeDcId);
+
+    /// <summary>Monotonic clock shared with the account deadline and retry logic.</summary>
+    internal TimeProvider TimeProvider => _options.TimeProvider;
+
     private void ObserveAuthorization(int dc, object? value)
     {
-        if (value is AuthAuthorization or AuthSentCodeSuccess { Authorization: AuthAuthorization })
-            SetAuthorizedOn(dc);
+        if (value is not (AuthAuthorization or
+            AuthSentCodeSuccess { Authorization: AuthAuthorization } or
+            AuthLoginTokenSuccess { Authorization: AuthAuthorization } or
+            AccountEmailVerifiedLogin { SentCode: AuthSentCodeSuccess { Authorization: AuthAuthorization } }))
+            return;
+        SetAuthorizedOn(dc);
+        if (dc == HomeDcId)
+            EnsureUpdateRecoveryStarted();
     }
 
     private bool IsAuthorizedOn(int dc)
@@ -26,6 +38,26 @@ public sealed partial class RawAccountClient
     {
         lock (_authorizedGate)
             _authorizedDcs.Add(dc);
+    }
+
+    /// <summary>Forgets every in-memory authorization after the server revoked it.</summary>
+    internal void ClearAuthorizations()
+    {
+        lock (_authorizedGate)
+            _authorizedDcs.Clear();
+    }
+
+    /// <summary>
+    /// Makes <paramref name="dcId"/> the account home DC after Telegram authorized the session there,
+    /// for example after a QR login imported the token on the account's DC.
+    /// </summary>
+    internal void AdoptHomeDc(int dcId)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(dcId);
+        _ = _directory.Resolve(dcId);
+        SetAuthorizedOn(dcId);
+        Volatile.Write(ref _homeDc, dcId);
+        EnsureUpdateRecoveryStarted();
     }
 
     private async ValueTask TransferAuthorizationAsync(int sourceDc, int targetDc, RpcBudget budget, CancellationToken ct)

@@ -7,7 +7,11 @@ namespace GrapeTD.Client;
 /// <summary>Typed Telegram User API operations and method-specific retry policies.</summary>
 public sealed partial class TelegramClient : IAsyncDisposable
 {
-    public TelegramClient(TelegramClientOptions options) => Raw = new RawAccountClient(options);
+    public TelegramClient(TelegramClientOptions options)
+    {
+        Raw = new RawAccountClient(options);
+        _callOptions = options.Calls;
+    }
 
     public RawAccountClient Raw { get; }
 
@@ -39,7 +43,18 @@ public sealed partial class TelegramClient : IAsyncDisposable
             timeout, unknownRetries: 1, cancellationToken);
     }
 
-    public ValueTask DisposeAsync() => Raw.DisposeAsync();
+    public async ValueTask DisposeAsync()
+    {
+        try
+        {
+            if (CloseCalls() is { } calls)
+                await calls.DisposeAsync().ConfigureAwait(false);
+        }
+        finally
+        {
+            await Raw.DisposeAsync().ConfigureAwait(false);
+        }
+    }
 
     private static long CreateRandomId()
     {

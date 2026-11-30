@@ -36,12 +36,57 @@ public static class AuthHandshake
     /// <param name="send">Sends one complete unencrypted envelope.</param>
     /// <param name="receive">Returns one complete unencrypted envelope.</param>
     /// <param name="cancellationToken">Cancels the handshake between transport operations.</param>
-    public static async Task<DcAuthContext> CreateAsync(
+    public static Task<DcAuthContext> CreateAsync(
         int dcId,
+        Func<ReadOnlyMemory<byte>, CancellationToken, ValueTask> send,
+        Func<CancellationToken, ValueTask<byte[]>> receive,
+        CancellationToken cancellationToken) =>
+        CreateCoreAsync(dcId, TrustedKeys.Select, send, receive, cancellationToken);
+
+    /// <summary>
+    /// Runs the handshake accepting only <paramref name="serverKey"/>, for example a CDN public key
+    /// obtained from <c>help.getCdnConfig</c>. The server must still offer its fingerprint.
+    /// </summary>
+    /// <param name="dcId">
+    /// Target DC identifier written to p_q_inner_data_dc. Production DCs are positive and test
+    /// DCs have 10000 added; media DCs may be negative. Zero is rejected.
+    /// </param>
+    /// <param name="serverKey">The only RSA public key accepted for this handshake.</param>
+    /// <param name="send">Sends one complete unencrypted envelope.</param>
+    /// <param name="receive">Returns one complete unencrypted envelope.</param>
+    /// <param name="cancellationToken">Cancels the handshake between transport operations.</param>
+    public static Task<DcAuthContext> CreateAsync(
+        int dcId,
+        RsaPublicKey serverKey,
         Func<ReadOnlyMemory<byte>, CancellationToken, ValueTask> send,
         Func<CancellationToken, ValueTask<byte[]>> receive,
         CancellationToken cancellationToken)
     {
+        ArgumentNullException.ThrowIfNull(serverKey);
+        TrustedKeys.RsaKey pinned = serverKey.Key;
+        return CreateCoreAsync(dcId, fingerprints => SelectPinned(pinned, fingerprints), send, receive, cancellationToken);
+    }
+
+    private static TrustedKeys.RsaKey? SelectPinned(TrustedKeys.RsaKey key, ReadOnlySpan<long> fingerprints)
+    {
+        foreach (long fingerprint in fingerprints)
+        {
+            if (fingerprint == key.Fingerprint)
+                return key;
+        }
+        return null;
+    }
+
+    private delegate TrustedKeys.RsaKey? RsaKeySelector(ReadOnlySpan<long> fingerprints);
+
+    private static async Task<DcAuthContext> CreateCoreAsync(
+        int dcId,
+        RsaKeySelector selectKey,
+        Func<ReadOnlyMemory<byte>, CancellationToken, ValueTask> send,
+        Func<CancellationToken, ValueTask<byte[]>> receive,
+        CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(selectKey);
         ArgumentNullException.ThrowIfNull(send);
         ArgumentNullException.ThrowIfNull(receive);
         if (dcId == 0)
@@ -56,7 +101,7 @@ public static class AuthHandshake
         var resPq = ParseResPq(resPqFrame.Body);
         RequireEqual(resPq.Nonce, nonce, "resPQ nonce");
 
-        var rsaKey = TrustedKeys.Select(resPq.Fingerprints)
+        var rsaKey = selectKey(resPq.Fingerprints)
             ?? throw new InvalidDataException("Server did not offer a trusted RSA public key.");
         var (p, q) = FactorPq(resPq.Pq);
         byte[] pBytes = ToBigEndian(p);

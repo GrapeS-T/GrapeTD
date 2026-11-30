@@ -1,6 +1,7 @@
 using System.Net;
 using GrapeTD.Transport;
 using GrapeTD.Storage;
+using GrapeTD.Client.Calls;
 
 namespace GrapeTD.Client;
 
@@ -25,4 +26,8 @@ public sealed class TelegramClientOptions
     public TimeSpan MaximumFloodWait { get; init; } = TimeSpan.FromSeconds(60);
     public TimeProvider TimeProvider { get; init; } = TimeProvider.System;
     public int PeerCapacity { get; init; } = 100_000;
+    /// <summary>Optional signaling and media settings for the account's call manager.</summary>
+    public CallManagerOptions? Calls { get; init; }
+    /// <summary>Enables managed Secret Chats with a device-local store and durable event consumer.</summary>
+    public SecretChatOptions? SecretChats { get; init; }
 }

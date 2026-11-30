@@ -7,16 +7,22 @@ namespace GrapeTD.Client;
 
 public sealed partial class RawAccountClient
 {
+    private static readonly TimeSpan UpdateIdleTime = TimeSpan.FromMinutes(15);
     private readonly UpdateEngine _updates;
     private readonly Lock _updateStartGate = new();
     private readonly CancellationTokenSource _updateStop = new();
     private Task? _updateStart;
+    private Task? _updateIdleMonitor;
+    private long _lastUpdate;
     private bool _stoppingUpdates;
 
     public UpdateEngine Updates => _updates;
 
     /// <summary>Reports failure to establish or decode the incoming updates stream.</summary>
     public event Action<Exception>? UpdateStreamFailed;
+
+    /// <summary>Login token and sent-code notifications, including before account authorization.</summary>
+    public event Action<UpdateBase>? AuthorizationUpdateReceived;
 
     /// <summary>Server-assigned message ID for a send random ID, including late RPC results.</summary>
     public event Action<UpdateMessageID>? MessageIdAssigned;
@@ -33,7 +39,12 @@ public sealed partial class RawAccountClient
 
     private async Task StartUpdatesAsync()
     {
-        try { await _updates.StartAsync(_updateStop.Token).ConfigureAwait(false); }
+        try
+        {
+            await _updates.StartAsync(_updateStop.Token).ConfigureAwait(false);
+            Volatile.Write(ref _lastUpdate, _options.TimeProvider.GetTimestamp());
+            _updateIdleMonitor = MonitorUpdateIdleAsync(_updateStop.Token);
+        }
         catch (OperationCanceledException) when (_updateStop.IsCancellationRequested) { }
         catch (Exception error)
         {
@@ -42,27 +53,104 @@ public sealed partial class RawAccountClient
         }
     }
 
+    private async Task MonitorUpdateIdleAsync(CancellationToken ct)
+    {
+        var time = _options.TimeProvider;
+        try
+        {
+            while (true)
+            {
+                long last = Volatile.Read(ref _lastUpdate);
+                TimeSpan remaining = UpdateIdleTime - time.GetElapsedTime(last);
+                if (remaining > TimeSpan.Zero)
+                    await Task.Delay(remaining, time, ct).ConfigureAwait(false);
+                else if (Interlocked.CompareExchange(ref _lastUpdate, time.GetTimestamp(), last) == last &&
+                    IsAuthorizedOn(HomeDcId))
+                    _updates.SignalGap();
+            }
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
+    }
+
     private void OnIncoming(int dc, MtIncomingMessage message)
     {
-        if (dc != HomeDcId || !IsAuthorizedOn(dc))
+        if (dc != HomeDcId)
             return;
-        try { Deliver(UpdatesBase.Read(message.Body.Span)); }
+        bool authorized = IsAuthorizedOn(dc);
+        try
+        {
+            var updates = UpdatesBase.Read(message.Body.Span);
+            if (authorized)
+                Deliver(updates);
+            else
+                DeliverAuthorizationUpdates(updates);
+        }
         catch (InvalidDataException error)
         {
-            _updates.SignalGap();
+            if (authorized)
+                _updates.SignalGap();
             ReportUpdateError(error);
+        }
+    }
+
+    private void DeliverAuthorizationUpdates(UpdatesBase updates)
+    {
+        switch (updates)
+        {
+            case UpdateShort one:
+                ObserveControlUpdate(one.Update);
+                break;
+            case GrapeTD.Api.Schema.Updates batch:
+                foreach (var update in batch.UpdatesValue)
+                    ObserveControlUpdate(update);
+                break;
+            case UpdatesCombined batch:
+                foreach (var update in batch.Updates)
+                    ObserveControlUpdate(update);
+                break;
+        }
+    }
+
+    private void ObserveControlUpdate(UpdateBase update)
+    {
+        if (update is UpdateDcOptions endpoints)
+        {
+            _directory.ApplyOptions(endpoints.DcOptions, _options.PreferIpv6);
+            return;
+        }
+        if (update is not (UpdateLoginToken or UpdateSentPhoneCode) || AuthorizationUpdateReceived is not { } handlers)
+            return;
+        foreach (Action<UpdateBase> handler in handlers.GetInvocationList())
+        {
+            try { handler(update); }
+            catch (Exception error) { ReportUpdateError(error); }
         }
     }
 
     private void ObserveResult(int dc, MtResult message)
     {
         ObserveAuthorization(dc, message.Value);
-        if (message.Value is not UpdatesBase)
+        var updates = message.Value switch
+        {
+            UpdatesBase standalone => standalone,
+            PaymentsPaymentResult payment => payment.Updates,
+            MessagesInvitedUsers invited => invited.Updates,
+            MessagesChatInviteJoinResultOk joined => joined.Updates,
+            _ => null,
+        };
+        // A non-late result was already observed by the dispatching call; only a late result, whose
+        // caller has stopped waiting, needs this path.
+        if (updates is null && message.Late)
             ObservePeers(message.Value);
         if (!IsAuthorizedOn(dc))
+        {
+            if (updates is not null && dc == HomeDcId)
+                DeliverAuthorizationUpdates(updates);
             return;
-        EnsureUpdateRecoveryStarted();
-        if (message.Value is UpdatesBase updates)
+        }
+        if (dc == HomeDcId)
+            EnsureUpdateRecoveryStarted();
+        if (updates is not null)
             Deliver(updates);
     }
 
@@ -74,6 +162,7 @@ public sealed partial class RawAccountClient
 
     private void Deliver(UpdatesBase updates)
     {
+        Volatile.Write(ref _lastUpdate, _options.TimeProvider.GetTimestamp());
         ObservePeers(updates);
         if (updates is UpdatesTooLong)
         {
@@ -82,8 +171,23 @@ public sealed partial class RawAccountClient
         }
 
         var envelope = UpdateProjection.Envelope(updates);
+        if (_secretChats is not null && envelope.Updates.Any(static x =>
+            x.Payload is UpdateNewEncryptedMessage or UpdateEncryption))
+        {
+            // GetDifference uses only the last processed qts. Do not move it on socket receipt.
+            _updates.SignalGap();
+            envelope = new UpdatesEnvelope
+            {
+                Updates = envelope.Updates.Where(static x => x.Payload is not (UpdateNewEncryptedMessage or UpdateEncryption)).ToArray(),
+                SeqStart = envelope.SeqStart, Seq = envelope.Seq, Date = envelope.Date,
+            };
+        }
         foreach (var update in envelope.Updates)
         {
+            if (update.Payload is UpdateBase typed)
+                ObserveControlUpdate(typed);
+            if (update.Payload is UpdatePtsChanged)
+                _updates.SignalGap();
             switch (update.Payload)
             {
                 case UpdateNewMessage item: ObserveMessageContext(item.Message); break;
@@ -97,17 +201,6 @@ public sealed partial class RawAccountClient
                 {
                     try { handler(assigned); }
                     catch (Exception error) { ReportUpdateError(error); }
-                }
-            }
-            if (update.Payload is UpdateChannelTooLong channel)
-                _updates.SignalGap(channel.ChannelId);
-            if (update.Payload is UpdateNewEncryptedMessage or UpdateEncryption)
-            {
-                ReportUpdateError(new NotSupportedException("Secret Chat updates are not supported."));
-                if (update.Payload is UpdateNewEncryptedMessage)
-                {
-                    _updates.SignalGap();
-                    return;
                 }
             }
         }
@@ -170,7 +263,11 @@ public sealed partial class RawAccountClient
             try { await start.ConfigureAwait(false); }
             catch { /* Startup already reported the error. */ }
         }
+        if (_updateIdleMonitor is { } idle)
+            await idle.ConfigureAwait(false);
         await _updates.DisposeAsync().ConfigureAwait(false);
+        if (_secretChats is { } manager)
+            await manager.DisposeAsync().ConfigureAwait(false);
         _updateStop.Dispose();
     }
 

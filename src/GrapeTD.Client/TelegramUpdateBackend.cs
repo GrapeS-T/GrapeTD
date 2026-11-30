@@ -1,21 +1,30 @@
 using GrapeTD.Api.Schema;
+using GrapeTD.MtProto;
 using GrapeTD.Updates;
 
 namespace GrapeTD.Client;
 
 internal sealed class TelegramUpdateBackend(RawAccountClient client) : IUpdateBackend
 {
-    public async ValueTask<GlobalCursors> GetStateAsync(CancellationToken ct) =>
-        ToCursors(await client.InvokeFacadeAsync(new UpdatesGetState(), null, 1, ct).ConfigureAwait(false));
+    public async ValueTask<GlobalCursors> GetStateAsync(CancellationToken ct)
+    {
+        var state = ToCursors(await client.InvokeFacadeAsync(new UpdatesGetState(), null, 1, ct).ConfigureAwait(false));
+        if (client.SecretChats is not { } manager)
+            return state;
+        if (manager.DurableQts == 0 && manager.Chats.Count == 0)
+            await manager.CommitDifferenceQtsAsync(state.Qts, ct).ConfigureAwait(false);
+        return state with { Qts = manager.DurableQts };
+    }
 
     public async ValueTask<GlobalDifferenceResult> GetDifferenceAsync(GlobalCursors from, int limit, CancellationToken ct)
     {
+        int qts = client.SecretChats?.DurableQts ?? from.Qts;
         UpdatesDifferenceBase difference;
         try
         {
             difference = await client.InvokeFacadeAsync(new UpdatesGetDifference
             {
-                Pts = from.Pts, Qts = from.Qts, Date = from.Date, PtsLimit = limit,
+                Pts = from.Pts, Qts = qts, Date = from.Date, PtsLimit = limit,
             }, null, 1, ct).ConfigureAwait(false);
         }
         catch (InvalidDataException error)
@@ -24,20 +33,38 @@ internal sealed class TelegramUpdateBackend(RawAccountClient client) : IUpdateBa
         }
         return difference switch
         {
-            UpdatesDifferenceEmpty x => new() { Kind = GlobalDifferenceKind.Empty, NextCursors = new(from.Pts, from.Qts, x.Seq, x.Date) },
+            UpdatesDifferenceEmpty x => new() { Kind = GlobalDifferenceKind.Empty, NextCursors = new(from.Pts, qts, x.Seq, x.Date) },
             UpdatesDifferenceTooLong x => new() { Kind = GlobalDifferenceKind.TooLong, TooLongPts = x.Pts },
-            UpdatesDifference x => ProjectGlobal(GlobalDifferenceKind.Final, x.State, x.NewMessages, x.OtherUpdates, x.NewEncryptedMessages.Length),
-            UpdatesDifferenceSlice x => ProjectGlobal(GlobalDifferenceKind.Slice, x.IntermediateState, x.NewMessages, x.OtherUpdates, x.NewEncryptedMessages.Length),
+            UpdatesDifference x => await ProjectGlobalAsync(GlobalDifferenceKind.Final, x.State, x.NewMessages, x.OtherUpdates, x.NewEncryptedMessages, ct).ConfigureAwait(false),
+            UpdatesDifferenceSlice x => await ProjectGlobalAsync(GlobalDifferenceKind.Slice, x.IntermediateState, x.NewMessages, x.OtherUpdates, x.NewEncryptedMessages, ct).ConfigureAwait(false),
         };
     }
 
     public async ValueTask<ChannelDifferenceResult> GetChannelDifferenceAsync(long channelId, int pts, int limit, CancellationToken ct)
     {
-        var (channel, _) = await ResolveChannelAsync(channelId, ct).ConfigureAwait(false);
-        var difference = await client.InvokeFacadeAsync(new UpdatesGetChannelDifference
+        var budget = client.CreateBudget(null);
+        var key = new PeerKey(PeerKind.Channel, channelId);
+        UpdatesChannelDifferenceBase difference;
+        for (int attempt = 0; ; ++attempt)
         {
-            Channel = channel, Filter = new ChannelMessagesFilterEmpty(), Pts = pts, Limit = limit,
-        }, null, 1, ct).ConfigureAwait(false);
+            var (channel, _) = await ResolveChannelAsync(channelId, ct).ConfigureAwait(false);
+            try
+            {
+                difference = await client.InvokeFacadeAsync(new UpdatesGetChannelDifference
+                {
+                    Channel = channel, Filter = new ChannelMessagesFilterEmpty(), Pts = pts, Limit = limit,
+                }, budget.Remaining(), 1, ct).ConfigureAwait(false);
+                break;
+            }
+            catch (RpcErrorException error) when (error.ErrorType is "CHANNEL_INVALID" or "CHANNEL_PRIVATE" or
+                "CHANNEL_PUBLIC_GROUP_NA" or "FROM_MESSAGE_BOT_DISABLED" or "MSG_ID_INVALID")
+            {
+                if (channel is InputChannel full)
+                    client.InvalidatePeerAccessHash(key, full.AccessHash);
+                if (attempt != 0 || channel is not InputChannel)
+                    throw new GrapeTD.Updates.PeerResolutionRequiredException(channelId, "Telegram rejected channel access.", error);
+            }
+        }
         return difference switch
         {
             UpdatesChannelDifferenceEmpty x => new() { Kind = ChannelDifferenceKind.Empty, NewPts = x.Pts, Final = x.Final, TimeoutMs = ToMilliseconds(x.Timeout) },
@@ -91,7 +118,8 @@ internal sealed class TelegramUpdateBackend(RawAccountClient client) : IUpdateBa
         if (!client.TryResolvePeer(key, out var peer))
         {
             await client.RefreshDialogPeersAsync(ct).ConfigureAwait(false);
-            client.TryResolvePeer(key, out peer);
+            if (!client.TryResolvePeer(key, out peer))
+                client.TryResolveChannelContext(key, out peer);
         }
         return peer switch
         {
@@ -104,12 +132,15 @@ internal sealed class TelegramUpdateBackend(RawAccountClient client) : IUpdateBa
         };
     }
 
-    private static GlobalDifferenceResult ProjectGlobal(GlobalDifferenceKind kind, UpdatesState state,
-        MessageBase[] messages, UpdateBase[] updates, int encryptedCount)
+    private async ValueTask<GlobalDifferenceResult> ProjectGlobalAsync(GlobalDifferenceKind kind, UpdatesState state,
+        MessageBase[] messages, UpdateBase[] updates, EncryptedMessageBase[] encrypted, CancellationToken ct)
     {
-        if (encryptedCount != 0)
-            throw new UpdateDifferenceDecodeException("The difference contains unsupported end-to-end encrypted messages.");
-        return new() { Kind = kind, NextCursors = ToCursors(state), Envelope = UpdateProjection.Difference(messages, updates) };
+        await client.ApplySecretDifferenceAsync(state.Qts, updates, encrypted, ct).ConfigureAwait(false);
+        return new()
+        {
+            Kind = kind, NextCursors = ToCursors(state),
+            Envelope = UpdateProjection.Difference(messages, updates, encrypted, client.SecretChats is not null),
+        };
     }
 
     private static GlobalCursors ToCursors(UpdatesState x) => new(x.Pts, x.Qts, x.Seq, x.Date);

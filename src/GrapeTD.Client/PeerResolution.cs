@@ -45,6 +45,18 @@ public sealed partial class RawAccountClient
         };
     }
 
+    internal bool TryResolveChannelContext(PeerKey target, out InputPeerBase result)
+    {
+        if (target.Kind == PeerKind.Channel && _peers.TryFindMessageContext(target, out var context) &&
+            context.MessageId is > 0 and <= int.MaxValue && TryResolvePeer(context.ContainingPeer, out var containing))
+        {
+            result = new InputPeerChannelFromMessage { Peer = containing, MsgId = (int)context.MessageId, ChannelId = target.Id };
+            return true;
+        }
+        result = new InputPeerEmpty();
+        return false;
+    }
+
     private void ObserveMessageContext(MessageBase message)
     {
         switch (message)

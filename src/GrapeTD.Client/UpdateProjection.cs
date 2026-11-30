@@ -27,14 +27,24 @@ internal static class UpdateProjection
         return result;
     }
 
-    internal static UpdatesEnvelope Difference(MessageBase[] messages, UpdateBase[] updates)
+    internal static UpdatesEnvelope Difference(MessageBase[] messages, UpdateBase[] updates,
+        EncryptedMessageBase[]? encrypted = null, bool secretQueueManaged = false)
     {
-        var result = new UpdateEvent[checked(messages.Length + updates.Length)];
+        var result = new UpdateEvent[checked(messages.Length + updates.Length + (encrypted?.Length ?? 0))];
         int i = 0;
         foreach (var message in messages)
             result[i++] = new() { Payload = message };
         foreach (var update in updates)
-            result[i++] = Project(update);
+        {
+            // The difference carries the aggregate qts. The managed queue has already
+            // committed it; keep the concrete DTO visible without reapplying its cursor.
+            result[i++] = secretQueueManaged && update is UpdateNewEncryptedMessage
+                ? new() { Payload = update }
+                : Project(update);
+        }
+        if (encrypted is not null)
+            foreach (var message in encrypted)
+                result[i++] = new() { Payload = message };
         return new() { Updates = result };
     }
 
@@ -56,7 +66,9 @@ internal static class UpdateProjection
             UpdateEditChannelMessage x => ProjectChannel(x.Message, x.Pts, x.PtsCount),
             UpdateDeleteChannelMessages x => UpdateCursor.ChannelPts(x.ChannelId, x.Pts, x.PtsCount),
             UpdateChannelWebPage x => UpdateCursor.ChannelPts(x.ChannelId, x.Pts, x.PtsCount),
+            UpdateReadChannelInbox x => UpdateCursor.ChannelPts(x.ChannelId, x.Pts, 0),
             UpdatePinnedChannelMessages x => UpdateCursor.ChannelPts(x.ChannelId, x.Pts, x.PtsCount),
+            UpdateNewEncryptedMessage x => UpdateCursor.GlobalQts(x.Qts),
             UpdateMessagePollVote x => UpdateCursor.GlobalQts(x.Qts),
             UpdateChatParticipant x => UpdateCursor.GlobalQts(x.Qts),
             UpdateChannelParticipant x => UpdateCursor.GlobalQts(x.Qts),
@@ -73,14 +85,17 @@ internal static class UpdateProjection
             UpdateManagedBot x => UpdateCursor.GlobalQts(x.Qts),
             UpdateBotGuestChatQuery x => UpdateCursor.GlobalQts(x.Qts),
             UpdateBotStarsSubscription x => UpdateCursor.GlobalQts(x.Qts),
-            // End-to-end contents are reported separately and are never consumer-confirmed as qts.
             _ => UpdateCursor.None,
         };
         return update switch
         {
             UpdateUserStatus x => new() { Payload = x, Category = UpdateCategory.Live, CoalesceKey = x.UserId },
             UpdateUserTyping x => new() { Payload = x, Category = UpdateCategory.Live, CoalesceKey = ~x.UserId },
-            UpdatePhoneCall x => new() { Payload = x, Category = UpdateCategory.LatencyCritical },
+            UpdateChatUserTyping or UpdateChannelUserTyping => new() { Payload = update, Category = UpdateCategory.Live },
+            UpdateChannelTooLong x => new() { Payload = x, ChannelGap = x.ChannelId },
+            UpdatePhoneCall or UpdatePhoneCallSignalingData or UpdateGroupCall or UpdateGroupCallParticipants
+                or UpdateGroupCallConnection or UpdateGroupCallChainBlocks or UpdateGroupCallEncryptedMessage
+                => new() { Payload = update, Category = UpdateCategory.LatencyCritical },
             _ => new() { Payload = update, Cursor = cursor },
         };
     }

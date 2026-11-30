@@ -44,6 +44,7 @@ public sealed class UpdateEngine : IAsyncDisposable
     private GlobalCursors _globalEngine;
     private GlobalCursors _globalAck;
     private bool _globalGap;
+    private long _globalGapVersion;
     private bool _globalDecodeFailed;
     private bool _applyingDifference;
     private bool _differenceInconsistent;
@@ -117,6 +118,8 @@ public sealed class UpdateEngine : IAsyncDisposable
             if (checkpoint.Version != UpdateCheckpoint.CurrentVersion)
                 throw new ArgumentException(
                     $"Unsupported update checkpoint version {checkpoint.Version}.", nameof(checkpoint));
+            if (checkpoint.ChannelPts.Count > _options.MaxTrackedChannels)
+                throw new ArgumentException("The update checkpoint exceeds the configured channel limit.", nameof(checkpoint));
 
             _hasCheckpoint = true;
             _globalEngine = checkpoint.Global;
@@ -171,7 +174,6 @@ public sealed class UpdateEngine : IAsyncDisposable
                 {
                     _globalEngine = state;
                     _globalAck = state;
-                    _globalGap = false;
                 }
             }
             else
@@ -222,6 +224,7 @@ public sealed class UpdateEngine : IAsyncDisposable
             // Events that arrived while the baseline was being established are applied now, in
             // arrival order, through the normal gap-checking path.
             ReplayStartBufferLocked();
+            EnsureGlobalRecoveryLocked();
             settle = _globalGap || _channelRecovery.Count != 0;
         }
         FlushNotices();
@@ -365,11 +368,17 @@ public sealed class UpdateEngine : IAsyncDisposable
         {
             if (_disposed)
                 return;
-            if (channelId is { } id)
-                StartChannelGapLocked(GetOrCreateChannelLocked(id));
-            else
-                StartGlobalGapLocked();
+            if (channelId is not { } id)
+            {
+                ++_globalGapVersion;
+                _globalGap = true;
+                if (_baselineReady)
+                    EnsureGlobalRecoveryLocked();
+            }
+            else if (GetOrCreateChannelLocked(id) is { } channel)
+                StartChannelGapLocked(channel);
         }
+        FlushNotices();
     }
 
     /// <summary>Seeds an untracked channel from a dialog's <c>pts</c>.</summary>
@@ -380,14 +389,10 @@ public sealed class UpdateEngine : IAsyncDisposable
         {
             if (_disposed)
                 return;
-            if (!_channels.TryGetValue(channelId, out var channel))
-            {
+            if (!_channels.ContainsKey(channelId) && TryMakeChannelRoomLocked(channelId))
                 AddChannelLocked(new ChannelState(channelId) { Pts = pts, AckPts = pts });
-                return;
-            }
-            if (!channel.Gap && !channel.Broken && pts > channel.Pts)
-                channel.Pts = pts;
         }
+        FlushNotices();
     }
 
     /// <summary>Explicitly adopts a server state as the new global base point.</summary>
@@ -606,6 +611,8 @@ public sealed class UpdateEngine : IAsyncDisposable
 
     private void ApplyEventLocked(UpdateEvent update)
     {
+        if (update.ChannelGap is long channelId && GetOrCreateChannelLocked(channelId) is { } altered)
+            StartChannelGapLocked(altered);
         var cursor = update.Cursor;
         switch (cursor.Scope)
         {
@@ -639,16 +646,10 @@ public sealed class UpdateEngine : IAsyncDisposable
             BufferGlobalLocked(update);
             return;
         }
-        if (count <= 0)
-        {
-            if (pts > _globalEngine.Pts)
-                _globalEngine = _globalEngine with { Pts = pts };
-            DeliverLocked(update);
+        long expected = (long)_globalEngine.Pts + count;
+        if (pts < expected)
             return;
-        }
-        if (pts <= _globalEngine.Pts)
-            return;
-        if (pts != _globalEngine.Pts + count)
+        if (pts > expected)
         {
             if (_applyingDifference)
             {
@@ -670,16 +671,10 @@ public sealed class UpdateEngine : IAsyncDisposable
             BufferGlobalLocked(update);
             return;
         }
-        if (count <= 0)
-        {
-            if (qts > _globalEngine.Qts)
-                _globalEngine = _globalEngine with { Qts = qts };
-            DeliverLocked(update);
+        long expected = (long)_globalEngine.Qts + count;
+        if (qts < expected)
             return;
-        }
-        if (qts <= _globalEngine.Qts)
-            return;
-        if (qts != _globalEngine.Qts + count)
+        if (qts > expected)
         {
             if (_applyingDifference)
             {
@@ -720,22 +715,17 @@ public sealed class UpdateEngine : IAsyncDisposable
 
     private void ApplyChannelEventLocked(UpdateEvent update, UpdateCursor cursor)
     {
-        var channel = GetOrCreateChannelLocked(cursor.ChannelId);
+        if (GetOrCreateChannelLocked(cursor.ChannelId) is not { } channel)
+            return;
         if ((channel.Gap || channel.RequiresReset) && !_applyingDifference)
         {
             BufferChannelLocked(channel, update);
             return;
         }
-        if (cursor.PtsCount <= 0)
-        {
-            if (cursor.Pts > channel.Pts)
-                channel.Pts = cursor.Pts;
-            DeliverLocked(update);
+        long expected = (long)channel.Pts + cursor.PtsCount;
+        if (cursor.Pts < expected)
             return;
-        }
-        if (cursor.Pts <= channel.Pts)
-            return;
-        if (cursor.Pts != channel.Pts + cursor.PtsCount)
+        if (cursor.Pts > expected)
         {
             if (_applyingDifference)
             {
@@ -857,6 +847,8 @@ public sealed class UpdateEngine : IAsyncDisposable
 
     private void BufferChannelLocked(ChannelState channel, UpdateEvent update)
     {
+        if (channel.Broken || channel.RequiresReset)
+            return;
         if (channel.Buffer.Count >= _options.ChannelLiveBufferCapacity)
         {
             channel.Buffer.Clear();
@@ -872,13 +864,15 @@ public sealed class UpdateEngine : IAsyncDisposable
         EnsureChannelRecoveryLocked(channel.ChannelId);
     }
 
-    private ChannelState GetOrCreateChannelLocked(long channelId)
+    private ChannelState? GetOrCreateChannelLocked(long channelId)
     {
         if (_channels.TryGetValue(channelId, out var channel))
         {
             TouchChannelLocked(channel);
             return channel;
         }
+        if (!TryMakeChannelRoomLocked(channelId))
+            return null;
         channel = new ChannelState(channelId);
         AddChannelLocked(channel);
         return channel;
@@ -888,7 +882,6 @@ public sealed class UpdateEngine : IAsyncDisposable
     {
         _channels[channel.ChannelId] = channel;
         channel.LruNode = _channelLru.AddLast(channel.ChannelId);
-        EvictChannelsLocked(channel.ChannelId);
     }
 
     private void TouchChannelLocked(ChannelState channel)
@@ -899,30 +892,25 @@ public sealed class UpdateEngine : IAsyncDisposable
         _channelLru.AddLast(channel.LruNode);
     }
 
-    private void EvictChannelsLocked(long protectedChannelId)
+    private bool TryMakeChannelRoomLocked(long channelId)
     {
-        while (_channels.Count > _options.MaxTrackedChannels)
+        if (_channels.Count < _options.MaxTrackedChannels)
+            return true;
+        var candidate = _channelLru.First;
+        while (candidate is not null)
         {
-            long? candidate = null;
-            foreach (long channelId in _channelLru)
+            var state = _channels[candidate.Value];
+            if (state.Pts == state.AckPts && !state.Gap && !state.Broken && !state.RequiresReset)
             {
-                if (channelId == protectedChannelId)
-                    continue;
-                if (!_channels.TryGetValue(channelId, out var state))
-                {
-                    candidate = channelId;
-                    break;
-                }
-                if (!state.Gap && !state.Broken && !state.RequiresReset)
-                {
-                    candidate = channelId;
-                    break;
-                }
+                _channels.Remove(candidate.Value);
+                _channelLru.Remove(candidate);
+                return true;
             }
-            if (candidate is not { } evict || !_channels.Remove(evict, out var channel))
-                return;
-            _channelLru.Remove(channel.LruNode!);
+            candidate = candidate.Next;
         }
+
+        AddNoticeLocked(new UpdateEngineNotice(UpdateNoticeKind.ChannelTrackingLimit, channelId));
+        return false;
     }
 
     // ----------------------------------------------------------------- recovery
@@ -951,11 +939,13 @@ public sealed class UpdateEngine : IAsyncDisposable
             while (true)
             {
                 GlobalCursors from;
+                long gapVersion;
                 lock (_gate)
                 {
                     if (_disposed || !_globalGap || _globalDecodeFailed)
                         return;
                     from = _globalEngine;
+                    gapVersion = _globalGapVersion;
                 }
 
                 GlobalDifferenceResult result;
@@ -988,7 +978,7 @@ public sealed class UpdateEngine : IAsyncDisposable
 
                 GlobalStep step;
                 lock (_gate)
-                    step = ApplyGlobalDifferenceLocked(result);
+                    step = ApplyGlobalDifferenceLocked(result, gapVersion != _globalGapVersion);
 
                 if (step == GlobalStep.NeedServerState)
                 {
@@ -1041,7 +1031,7 @@ public sealed class UpdateEngine : IAsyncDisposable
         }
     }
 
-    private GlobalStep ApplyGlobalDifferenceLocked(GlobalDifferenceResult result)
+    private GlobalStep ApplyGlobalDifferenceLocked(GlobalDifferenceResult result, bool gapSignaledDuringRequest)
     {
         if (_globalBufferOverflow)
         {
@@ -1065,7 +1055,7 @@ public sealed class UpdateEngine : IAsyncDisposable
                     return GlobalStep.Continue;
                 if (result.NextCursors is { } finalCursors)
                     AdvanceGlobalToLocked(finalCursors);
-                return DrainGlobalBufferLocked() ? GlobalStep.Resolved : GlobalStep.Continue;
+                return !gapSignaledDuringRequest && DrainGlobalBufferLocked() ? GlobalStep.Resolved : GlobalStep.Continue;
 
             case GlobalDifferenceKind.TooLong:
                 if (!_options.AllowGlobalResetOnTooLong)
@@ -1224,9 +1214,9 @@ public sealed class UpdateEngine : IAsyncDisposable
                         }
                         else
                         {
-                            bool drained = !result.Final || DrainChannelBufferLocked(channel);
                             if (result.NewPts > channel.Pts)
                                 channel.Pts = result.NewPts;
+                            bool drained = !result.Final || DrainChannelBufferLocked(channel);
                             if (result.Final && drained)
                             {
                                 channel.Gap = false;
@@ -1395,7 +1385,7 @@ public sealed class UpdateEngine : IAsyncDisposable
                 }
                 // The difference order is authoritative; duplicates are filtered by pts/pts_count,
                 // not by message id, because one entry can be edited several times at successive pts.
-                if (cursor.Scope == UpdateScope.ChannelPts && cursor.Pts > 0
+                if (cursor.Scope == UpdateScope.ChannelPts && cursor.PtsCount > 0
                     && _channels.TryGetValue(channelId, out var channel) && cursor.Pts <= channel.Pts)
                     continue;
                 ApplyEventLocked(update);
@@ -1566,32 +1556,27 @@ public sealed class UpdateEngine : IAsyncDisposable
                 return;
             _flushingNotices = true;
         }
-        try
+        while (true)
         {
-            while (true)
-            {
-                UpdateEngineNotice notice;
-                lock (_gate)
-                {
-                    if (_pendingNotices.Count == 0)
-                        break;
-                    notice = _pendingNotices[0];
-                    _pendingNotices.RemoveAt(0);
-                }
-                try
-                {
-                    Notice?.Invoke(notice);
-                }
-                catch (Exception)
-                {
-                    // A notice handler must not break update processing.
-                }
-            }
-        }
-        finally
-        {
+            UpdateEngineNotice notice;
             lock (_gate)
-                _flushingNotices = false;
+            {
+                if (_pendingNotices.Count == 0)
+                {
+                    _flushingNotices = false;
+                    return;
+                }
+                notice = _pendingNotices[0];
+                _pendingNotices.RemoveAt(0);
+            }
+            try
+            {
+                Notice?.Invoke(notice);
+            }
+            catch (Exception)
+            {
+                // A notice handler must not break update processing.
+            }
         }
     }
 

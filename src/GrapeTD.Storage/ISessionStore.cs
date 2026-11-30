@@ -20,4 +20,7 @@ public interface ISessionStore
     /// written and flushed; a failed save leaves the previous snapshot readable.
     /// </summary>
     ValueTask SaveAsync(AccountSnapshot snapshot, CancellationToken cancellationToken = default);
+
+    /// <summary>Removes the committed snapshot. Subsequent loads return no authorization.</summary>
+    ValueTask ClearAsync(CancellationToken cancellationToken = default);
 }

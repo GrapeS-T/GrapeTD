@@ -21,6 +21,9 @@ public sealed class UpdateEvent
 
     public PeerKey? Sender { get; init; }
 
+    /// <summary>Channel whose difference the server requested as part of this update.</summary>
+    public long? ChannelGap { get; init; }
+
     public override string ToString() => $"{Payload.GetType().Name}[{Cursor.Scope}]";
 }
 

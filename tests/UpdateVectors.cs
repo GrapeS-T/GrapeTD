@@ -27,12 +27,15 @@ internal static class UpdateVectors
         await DecodeFailureFreezesCheckpointAsync();
         await BrokenChannelDoesNotBlockOthersAsync();
         await ChannelDifferenceDeliversMissedUpdatesAsync();
+        await ZeroCountDoesNotSkipChannelEventsAsync();
+        await ChannelLimitPreservesUnacknowledgedCheckpointAsync();
         await ChannelTooLongRunsTwoStageResetAsync();
         await SubscriptionOverflowRequiresResyncAsync();
         await LiveUpdatesCoalesceAsync();
         await CriticalEventsHaveIndependentCapacityAsync();
         await TypedSubscriptionKeepsPayloadIdentityAsync();
         await SignalGapScopesToTheNamedSequenceAsync();
+        await GlobalSignalDuringDifferenceRequiresAnotherFetchAsync();
         await CombinedEnvelopeUsesSeqStartAsync();
         await RestartReconcilesTrackedChannelsAsync();
         await CheckpointRoundTripsThroughJsonAsync();
@@ -230,6 +233,58 @@ internal static class UpdateVectors
             "The buffered live update must follow the difference.");
     }
 
+    private static async Task ZeroCountDoesNotSkipChannelEventsAsync()
+    {
+        int calls = 0;
+        var backend = new FakeBackend
+        {
+            ChannelDifference = (channelId, pts) =>
+            {
+                Require(++calls == 1 && pts == 10, "Recovery skipped past missing events or fetched a needless second slice.");
+                return new ChannelDifferenceResult
+                {
+                    Kind = ChannelDifferenceKind.Full,
+                    Final = true,
+                    NewPts = 12,
+                    Envelope = Envelope(UpdateEventOf("caught-up", UpdateCursor.ChannelPts(channelId, 11, 1))),
+                };
+            },
+        };
+        await using var engine = new UpdateEngine(FastOptions, backend);
+        await engine.StartAsync();
+        await using var subscription = engine.Subscribe();
+        engine.SeedChannel(9, 10);
+
+        await engine.AcceptAsync(Envelope(UpdateEventOf("read", UpdateCursor.ChannelPts(9, 12, 0))));
+        using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(2));
+        await engine.WhenSettledAsync(limit.Token);
+
+        Require(engine.State.ChannelPts[9] == 12 && calls == 1,
+            "A future zero-count update must wait for the final difference point.");
+        Require((string)(await subscription.ReadAsync(limit.Token)).Payload == "caught-up", "A missing event was dropped.");
+        Require((string)(await subscription.ReadAsync(limit.Token)).Payload == "read", "The read event was not replayed after its gap closed.");
+    }
+
+    private static async Task ChannelLimitPreservesUnacknowledgedCheckpointAsync()
+    {
+        await using var engine = new UpdateEngine(new() { MaxTrackedChannels = 1 }, new FakeBackend());
+        await engine.StartAsync();
+        UpdateEngineNotice? limit = null;
+        engine.Notice += notice => limit = notice;
+        engine.SeedChannel(7, 10);
+        await engine.AcceptAsync(Envelope(UpdateEventOf("pending", UpdateCursor.ChannelPts(7, 11, 1))));
+        engine.SeedChannel(7, 50);
+        engine.SeedChannel(8, 20);
+
+        Require(engine.State.ChannelPts.TryGetValue(7, out int pts) && pts == 11 && engine.State.TrackedChannels == 1,
+            "A dialog read or an unrelated channel displaced an unacknowledged sequence.");
+        Require(limit is { Kind: UpdateNoticeKind.ChannelTrackingLimit, ChannelId: 8 }, "The tracking limit was silent.");
+        engine.Acknowledge(UpdateCursor.ChannelPts(7, 11, 1));
+        engine.SeedChannel(8, 20);
+        Require(engine.State.ChannelPts.TryGetValue(8, out pts) && pts == 20 && engine.State.TrackedChannels == 1,
+            "A completed channel could not be evicted to make room.");
+    }
+
     private static async Task ChannelTooLongRunsTwoStageResetAsync()
     {
         var backend = new FakeBackend { State = new GlobalCursors(0, 0, 0, 0) };
@@ -393,6 +448,33 @@ internal static class UpdateVectors
         await engine.WhenSettledAsync();
         Require(!engine.State.GlobalGap, "The global gap must close.");
         Require(engine.State.ChannelPts[5] == 1, "Global recovery must not disturb channel state.");
+    }
+
+    private static async Task GlobalSignalDuringDifferenceRequiresAnotherFetchAsync()
+    {
+        var initial = new GlobalCursors(1, 2, 3, 4);
+        var entered = new TaskCompletionSource<GlobalCursors>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var backend = new FakeBackend { State = initial };
+        backend.AsyncDifference = async (from, ct) =>
+        {
+            if (entered.TrySetResult(from))
+                await release.Task.WaitAsync(ct);
+            return new GlobalDifferenceResult { Kind = GlobalDifferenceKind.Empty };
+        };
+
+        await using var engine = new UpdateEngine(FastOptions, backend);
+        using var stop = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        engine.SignalGap();
+        var start = engine.StartAsync(stop.Token);
+        Require(await entered.Task.WaitAsync(stop.Token) == initial,
+            "A gap signaled before startup must reconcile from the established baseline.");
+
+        engine.SignalGap();
+        release.SetResult();
+        await start;
+        Require(backend.DifferenceCalls == 2 && !engine.State.GlobalGap,
+            "A response must not clear a gap signaled while its request was in flight.");
     }
 
     private static async Task CombinedEnvelopeUsesSeqStartAsync()
@@ -611,6 +693,21 @@ internal static class UpdateVectors
         store.PutMessageContext(new PeerKey(PeerKind.Chat, 79), 11);
         Require(store.MessageContextCount == 2, "Message contexts must stay bounded.");
         Require(!store.TryGetMessageContext(containing, 9, out _), "The oldest message context must be evicted.");
+
+        var changed = new PeerKey(PeerKind.User, 3);
+        store.Put(new PeerRecord { Kind = changed.Kind, Id = changed.Id, AccessHash = 334 });
+        Require(!store.InvalidateAccessHash(changed, 333) && store.TryGetFull(changed, out long fresh) && fresh == 334,
+            "Rejecting an older access hash invalidated a newer entity.");
+        Require(store.InvalidateAccessHash(changed, 334) && !store.TryGetFull(changed, out _),
+            "A rejected access hash remained usable.");
+
+        var targetChannel = new PeerKey(PeerKind.Channel, 91);
+        var inaccessible = new PeerKey(PeerKind.Channel, 92);
+        store.PutMessageContext(containing, 10, targetChannel);
+        store.PutMessageContext(inaccessible, 11, targetChannel);
+        Require(store.TryFindMessageContext(targetChannel, out var context) &&
+            context == new MessageContextKey(containing, 10),
+            "A newer message without a usable peer obscured a valid channel resolution context.");
     }
 
     private static UpdatesEnvelope Envelope(params UpdateEvent[] updates) => new() { Updates = updates };
@@ -650,6 +747,8 @@ internal static class UpdateVectors
         public Func<GlobalCursors, GlobalDifferenceResult> Difference { get; set; } =
             _ => new GlobalDifferenceResult { Kind = GlobalDifferenceKind.Empty };
 
+        public Func<GlobalCursors, CancellationToken, ValueTask<GlobalDifferenceResult>>? AsyncDifference { get; set; }
+
         public Func<long, int, ChannelDifferenceResult> ChannelDifference { get; set; } =
             (_, pts) => new ChannelDifferenceResult { Kind = ChannelDifferenceKind.Empty, NewPts = pts, Final = true };
 
@@ -676,7 +775,7 @@ internal static class UpdateVectors
             CancellationToken cancellationToken)
         {
             DifferenceCalls++;
-            return ValueTask.FromResult(Difference(from));
+            return AsyncDifference is { } fetch ? fetch(from, cancellationToken) : ValueTask.FromResult(Difference(from));
         }
 
         public ValueTask<ChannelDifferenceResult> GetChannelDifferenceAsync(long channelId, int pts, int limit,

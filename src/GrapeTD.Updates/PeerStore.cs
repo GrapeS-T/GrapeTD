@@ -171,6 +171,18 @@ public sealed class PeerStore
         }
     }
 
+    /// <summary>Invalidates an access hash only if no newer entity has replaced it.</summary>
+    public bool InvalidateAccessHash(PeerKey key, long accessHash)
+    {
+        lock (_gate)
+        {
+            if (!_entries.TryGetValue(key, out var node) || node.Value.Record.AccessHash != accessHash)
+                return false;
+            node.Value = new Entry(node.Value.Record with { AccessHash = 0, Min = true });
+            return true;
+        }
+    }
+
     public void Clear()
     {
         lock (_gate)
@@ -227,6 +239,29 @@ public sealed class PeerStore
 
     public bool TryGetMessageContext(PeerKey containingPeer, long messageId, out PeerKey target) =>
         TryGetMessageContext(new MessageContextKey(containingPeer, messageId), out target);
+
+    /// <summary>Finds the most recent message with a usable containing peer for this target.</summary>
+    public bool TryFindMessageContext(PeerKey target, out MessageContextKey context)
+    {
+        lock (_gate)
+        {
+            for (var node = _contextLru.First; node is not null; node = node.Next)
+            {
+                var key = node.Value;
+                if (_messageContexts[key].Target != target || key.ContainingPeer == target)
+                    continue;
+                if (key.ContainingPeer.Kind == PeerKind.Chat ||
+                    (_entries.TryGetValue(key.ContainingPeer, out var entry) &&
+                        entry.Value.Record is { Min: false, HasAccessHash: true }))
+                {
+                    context = key;
+                    return true;
+                }
+            }
+        }
+        context = default;
+        return false;
+    }
 
     /// <summary>Most-recently used peers for a persisted snapshot.</summary>
     public IReadOnlyList<PeerRecord> Snapshot(int max)

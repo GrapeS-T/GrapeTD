@@ -15,10 +15,35 @@ public static class StorageVectors
         CheckSnapshotValidation();
         CheckKeyProtection();
         CheckDecodeRejectsMalformedPayloads();
+        CheckMultiDcMigration();
         await FileStoreRoundTripAsync();
         await FileStoreFailsClosedAsync();
         await FailedReplacementKeepsPreviousSnapshotAsync();
         await ConcurrentSavesPublishOneSnapshotAsync();
+        await ForgetSessionAsync();
+    }
+
+    private static async Task ForgetSessionAsync()
+    {
+        string directory = Directory.CreateTempSubdirectory("grapetd-forget-").FullName;
+        try
+        {
+            string path = Path.Combine(directory, "session.bin");
+            byte[] key = new byte[EncryptedFileSessionStore.ProtectionKeyBytes];
+            ISessionStore store = EncryptedFileSessionStore.Create(path, key);
+            await store.SaveAsync(CreateSnapshot(definedKey: true));
+            await store.ClearAsync();
+            Require(await EncryptedFileSessionStore.Create(path, key).LoadAsync() is null,
+                "A new store loaded authorization that had been forgotten.");
+
+            store = new InMemorySessionStore(CreateSnapshot(definedKey: true));
+            await store.ClearAsync();
+            Require(await store.LoadAsync() is null, "The in-memory store retained a forgotten account.");
+        }
+        finally
+        {
+            Directory.Delete(directory, recursive: true);
+        }
     }
 
     private static void CheckKeyProtection()
@@ -118,7 +143,7 @@ public static class StorageVectors
         RejectDecode(trailing, "Trailing bytes were accepted.");
 
         var version = (byte[])payload.Clone();
-        BinaryPrimitives.WriteInt32LittleEndian(version, 2);
+        BinaryPrimitives.WriteInt32LittleEndian(version, AccountSnapshot.CurrentVersion + 1);
         RejectDecode(version, "An unsupported snapshot version was accepted.");
 
         var noVersion = (byte[])payload.Clone();
@@ -158,6 +183,26 @@ public static class StorageVectors
         RejectDecode(peerMin, "An invalid peer min flag was accepted.");
 
         RejectDecode(new byte[AccountSnapshot.MaxEncodedPayloadBytes + 1], "An oversized payload was accepted.");
+    }
+
+    private static void CheckMultiDcMigration()
+    {
+        // Version 1 had no trailing DC count; the preceding fields are unchanged.
+        var original = CreateSnapshot(definedKey: true);
+        byte[] legacy = original.Encode()[..^4];
+        BinaryPrimitives.WriteInt32LittleEndian(legacy, 1);
+        var migrated = AccountSnapshot.Decode(legacy);
+        Require(Equal(migrated, original) && migrated.AdditionalDcs.Count == 0, "A version 1 snapshot did not migrate.");
+
+        var next = new AccountSnapshot(2, original.DcKey, original.ServerSalt, original.ClockOffsetSeconds,
+            original.Global, original.Channels, original.Peers,
+            [new(5, DcKeyData.Referenced("protected/dc-5"), -42, 310)]);
+        var loaded = AccountSnapshot.Decode(next.Encode());
+        Require(Equal(migrated, loaded) && loaded.AdditionalDcs is
+            [{ DcId: 5, Key.ExternalReference: "protected/dc-5", ServerSalt: -42, ClockOffsetSeconds: 310 }],
+            "A different DC's key reference, salt or clock did not survive restoration.");
+        Reject(() => new AccountSnapshot(2, original.DcKey, 0, 0, default, additionalDcs:
+            [new(2, original.DcKey, 0, 0)]), "A second authorization for the home DC was accepted.");
     }
 
     private static async Task FileStoreRoundTripAsync()

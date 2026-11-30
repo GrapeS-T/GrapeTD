@@ -12,7 +12,7 @@ public sealed class UpdateEngineOptions
     /// <summary>Default queue bound for a subscription created without explicit options.</summary>
     public int DefaultSubscriptionCapacity { get; init; } = 256;
 
-    /// <summary>Maximum channel sequences tracked at once; the oldest inactive one is evicted.</summary>
+    /// <summary>Maximum channel sequences tracked at once; the oldest caught-up, acknowledged one is evicted.</summary>
     public int MaxTrackedChannels { get; init; } = 1_024;
 
     /// <summary><c>limit</c> passed to <c>updates.getDifference</c>.</summary>

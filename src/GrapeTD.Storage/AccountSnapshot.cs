@@ -12,8 +12,8 @@ namespace GrapeTD.Storage;
 /// </summary>
 public sealed class AccountSnapshot
 {
-    /// <summary>Version of the snapshot payload written and accepted by this build.</summary>
-    public const int CurrentVersion = 1;
+    /// <summary>Version of the snapshot payload written by this build; readers also accept version 1.</summary>
+    public const int CurrentVersion = 2;
 
     /// <summary>Smallest valid DC identifier.</summary>
     public const int MinDcId = 1;
@@ -49,8 +49,9 @@ public sealed class AccountSnapshot
 
     private readonly ReadOnlyCollection<ChannelCheckpoint> _channels;
     private readonly ReadOnlyCollection<StoredPeer> _peers;
+    private readonly ReadOnlyCollection<StoredDcAuthorization> _additionalDcs;
 
-    /// <summary>Creates a snapshot, validating every value and copying both collections.</summary>
+    /// <summary>Creates a snapshot, validating its values and copying the supplied collections.</summary>
     public AccountSnapshot(
         int homeDcId,
         DcKeyData key,
@@ -58,12 +59,16 @@ public sealed class AccountSnapshot
         long clockOffsetSeconds,
         GlobalCheckpoint global,
         IReadOnlyList<ChannelCheckpoint>? channels = null,
-        IReadOnlyList<StoredPeer>? peers = null)
+        IReadOnlyList<StoredPeer>? peers = null,
+        IReadOnlyList<StoredDcAuthorization>? additionalDcs = null)
     {
         ValidateScalars(homeDcId, key, clockOffsetSeconds, global);
 
         var channelSource = channels ?? Array.Empty<ChannelCheckpoint>();
         var peerSource = peers ?? Array.Empty<StoredPeer>();
+        var dcSource = additionalDcs ?? Array.Empty<StoredDcAuthorization>();
+        if (dcSource.Count > MaxDcId - 1)
+            throw new ArgumentException("The snapshot has too many DCs.", nameof(additionalDcs));
         if (channelSource.Count > MaxChannels)
             throw new ArgumentException("The snapshot has too many channel checkpoints.", nameof(channels));
         if (peerSource.Count > MaxPeers)
@@ -80,6 +85,10 @@ public sealed class AccountSnapshot
         {
             peerCopy[i] = peerSource[i];
         }
+        var dcCopy = new StoredDcAuthorization[dcSource.Count];
+        for (int i = 0; i < dcCopy.Length; ++i)
+            dcCopy[i] = dcSource[i];
+        ValidateAdditionalDcs(homeDcId, dcCopy);
 
         ValidateEntries(channelCopy, peerCopy);
 
@@ -90,6 +99,7 @@ public sealed class AccountSnapshot
         Global = global;
         _channels = Array.AsReadOnly(channelCopy);
         _peers = Array.AsReadOnly(peerCopy);
+        _additionalDcs = Array.AsReadOnly(dcCopy);
     }
 
     private AccountSnapshot(
@@ -99,7 +109,8 @@ public sealed class AccountSnapshot
         long clockOffsetSeconds,
         GlobalCheckpoint global,
         ChannelCheckpoint[] channels,
-        StoredPeer[] peers)
+        StoredPeer[] peers,
+        StoredDcAuthorization[] additionalDcs)
     {
         HomeDcId = homeDcId;
         DcKey = key;
@@ -108,6 +119,7 @@ public sealed class AccountSnapshot
         Global = global;
         _channels = Array.AsReadOnly(channels);
         _peers = Array.AsReadOnly(peers);
+        _additionalDcs = Array.AsReadOnly(additionalDcs);
     }
 
     /// <summary>Snapshot format version; always <see cref="CurrentVersion"/>.</summary>
@@ -134,6 +146,9 @@ public sealed class AccountSnapshot
     /// <summary>Bounded peer records, each scoped to its authorization.</summary>
     public IReadOnlyList<StoredPeer> Peers => _peers;
 
+    /// <summary>Protected ordinary DC authorizations other than the home DC; never contains CDN keys.</summary>
+    public IReadOnlyList<StoredDcAuthorization> AdditionalDcs => _additionalDcs;
+
     internal byte[] Encode()
     {
         int size = GetEncodedSize();
@@ -146,25 +161,7 @@ public sealed class AccountSnapshot
         WriteInt32(buffer, ref position, CurrentVersion);
         WriteInt32(buffer, ref position, HomeDcId);
 
-        if (DcKey.IsProtected)
-        {
-            buffer[position++] = 1;
-            var protectedKey = DcKey.ProtectedKey;
-            WriteInt32(buffer, ref position, protectedKey.Length);
-            protectedKey.CopyTo(buffer.AsSpan(position));
-            position += protectedKey.Length;
-            var keySalt = DcKey.KeySalt;
-            WriteInt32(buffer, ref position, keySalt.Length);
-            keySalt.CopyTo(buffer.AsSpan(position));
-            position += keySalt.Length;
-        }
-        else
-        {
-            buffer[position++] = 2;
-            int written = StrictUtf8.GetBytes(DcKey.ExternalReference!, buffer.AsSpan(position + 4));
-            WriteInt32(buffer, ref position, written);
-            position += written;
-        }
+        WriteKeyData(buffer, ref position, DcKey);
 
         WriteInt64(buffer, ref position, ServerSalt);
         WriteInt64(buffer, ref position, ClockOffsetSeconds);
@@ -192,6 +189,15 @@ public sealed class AccountSnapshot
             buffer[position++] = peer.IsMin ? (byte)1 : (byte)0;
         }
 
+        WriteInt32(buffer, ref position, _additionalDcs.Count);
+        foreach (var dc in _additionalDcs)
+        {
+            WriteInt32(buffer, ref position, dc.DcId);
+            WriteKeyData(buffer, ref position, dc.Key);
+            WriteInt64(buffer, ref position, dc.ServerSalt);
+            WriteInt64(buffer, ref position, dc.ClockOffsetSeconds);
+        }
+
         if (position != size)
             throw new InvalidOperationException("The account snapshot encoder produced an unexpected size.");
 
@@ -207,7 +213,7 @@ public sealed class AccountSnapshot
         {
             var reader = new PayloadReader(payload);
             int version = reader.ReadInt32();
-            if (version != CurrentVersion)
+            if (version is not (1 or CurrentVersion))
                 throw new InvalidDataException($"Unsupported account snapshot format version {version}.");
 
             int homeDcId = reader.ReadInt32();
@@ -246,10 +252,17 @@ public sealed class AccountSnapshot
                 peers[i] = new StoredPeer(authorizationId, (PeerKind)kindValue, id, accessHash, isMin);
             }
 
+            StoredDcAuthorization[] additionalDcs = version == 1
+                ? []
+                : new StoredDcAuthorization[reader.ReadCount(26, MaxDcId - 1)];
+            for (int i = 0; i < additionalDcs.Length; ++i)
+                additionalDcs[i] = new(reader.ReadInt32(), ReadKeyData(ref reader), reader.ReadInt64(), reader.ReadInt64());
+
             reader.RequireEnd();
             ValidateScalars(homeDcId, key, clockOffsetSeconds, global);
             ValidateEntries(channels, peers);
-            return new AccountSnapshot(homeDcId, key, serverSalt, clockOffsetSeconds, global, channels, peers);
+            ValidateAdditionalDcs(homeDcId, additionalDcs);
+            return new AccountSnapshot(homeDcId, key, serverSalt, clockOffsetSeconds, global, channels, peers, additionalDcs);
         }
         catch (ArgumentException error)
         {
@@ -259,17 +272,50 @@ public sealed class AccountSnapshot
 
     private int GetEncodedSize()
     {
-        int keySize;
-        if (DcKey.IsProtected)
+        int size = 4 + 4 + KeySize(DcKey) + 8 + 8 + 17 + 4 + (_channels.Count * 13) + 4 + (_peers.Count * 26) + 4;
+        foreach (var dc in _additionalDcs)
+            size = checked(size + 20 + KeySize(dc.Key));
+        return size;
+    }
+
+    private static int KeySize(DcKeyData key) => key.IsProtected
+        ? 9 + key.ProtectedKey.Length + key.KeySalt.Length
+        : 5 + StrictUtf8.GetByteCount(key.ExternalReference!);
+
+    private static void WriteKeyData(byte[] buffer, ref int position, DcKeyData key)
+    {
+        if (key.IsProtected)
         {
-            keySize = 1 + 4 + DcKey.ProtectedKey.Length + 4 + DcKey.KeySalt.Length;
+            buffer[position++] = 1;
+            var wrapped = key.ProtectedKey;
+            WriteInt32(buffer, ref position, wrapped.Length);
+            wrapped.CopyTo(buffer.AsSpan(position));
+            position += wrapped.Length;
+            var nonce = key.KeySalt;
+            WriteInt32(buffer, ref position, nonce.Length);
+            nonce.CopyTo(buffer.AsSpan(position));
+            position += nonce.Length;
         }
         else
         {
-            keySize = 1 + 4 + StrictUtf8.GetByteCount(DcKey.ExternalReference!);
+            buffer[position++] = 2;
+            int written = StrictUtf8.GetBytes(key.ExternalReference!, buffer.AsSpan(position + 4));
+            WriteInt32(buffer, ref position, written);
+            position += written;
         }
+    }
 
-        return 4 + 4 + keySize + 8 + 8 + 17 + 4 + (_channels.Count * 13) + 4 + (_peers.Count * 26);
+    private static void ValidateAdditionalDcs(int homeDcId, ReadOnlySpan<StoredDcAuthorization> additionalDcs)
+    {
+        if (additionalDcs.IsEmpty)
+            return;
+        var ids = new HashSet<int> { homeDcId };
+        foreach (var dc in additionalDcs)
+        {
+            ValidateScalars(dc.DcId, dc.Key, dc.ClockOffsetSeconds, default);
+            if (!ids.Add(dc.DcId))
+                throw new ArgumentException("The snapshot contains a duplicate DC authorization.", nameof(additionalDcs));
+        }
     }
 
     private static void ValidateScalars(int homeDcId, DcKeyData key, long clockOffsetSeconds, GlobalCheckpoint global)

@@ -187,6 +187,22 @@ public sealed class EncryptedFileSessionStore : ISessionStore
         }
     }
 
+    /// <inheritdoc />
+    public async ValueTask ClearAsync(CancellationToken cancellationToken = default)
+    {
+        await _writeGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            File.Delete(_path);
+            FlushDirectory(System.IO.Path.GetDirectoryName(_path));
+        }
+        finally
+        {
+            _writeGate.Release();
+        }
+    }
+
     private static async Task WriteTemporaryAsync(string path, byte[] contents, CancellationToken cancellationToken)
     {
         var options = new FileStreamOptions

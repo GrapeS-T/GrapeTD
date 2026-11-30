@@ -36,4 +36,12 @@ public sealed class InMemorySessionStore : ISessionStore
         Volatile.Write(ref _snapshot, snapshot);
         return ValueTask.CompletedTask;
     }
+
+    /// <inheritdoc />
+    public ValueTask ClearAsync(CancellationToken cancellationToken = default)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        Volatile.Write(ref _snapshot, null);
+        return ValueTask.CompletedTask;
+    }
 }

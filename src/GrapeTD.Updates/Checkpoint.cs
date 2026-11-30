@@ -91,6 +91,9 @@ public enum UpdateNoticeKind
     HistoryWindowReplaced,
 
     LiveEventsLost,
+
+    /// <summary>A channel could not be tracked without discarding another unresolved checkpoint.</summary>
+    ChannelTrackingLimit,
 }
 
 /// <summary>Out-of-band engine state transition, independent of delivered update payloads.</summary>

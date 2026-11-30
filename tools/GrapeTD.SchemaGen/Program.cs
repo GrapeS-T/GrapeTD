@@ -34,6 +34,19 @@ internal static class Program
             string root = ResolveRoot(options.Root);
             Manifest manifest = Manifest.Load(root);
             TlSchema api = TlSchema.Parse(manifest.Api.Text, manifest.Api.Path);
+            if (options.CompareRoot is { } compareRoot)
+            {
+                var previous = Manifest.Load(ResolveRoot(compareRoot));
+                ApiInventory.Compare(Console.Out, previous, manifest, api);
+                return 0;
+            }
+
+            if (options.Inventory)
+            {
+                ApiInventory.Write(Console.Out, manifest.Layer, api, ApiModel.Build(api));
+                return 0;
+            }
+
             TlSchema mtproto = TlSchema.Parse(manifest.MtProto.Text, manifest.MtProto.Path);
             uint vectorId = ApiEmitter.RequireVectorId(api);
             var outputs = new[]
@@ -148,7 +161,7 @@ internal static class Program
     private static void PrintHelp()
     {
         Console.WriteLine("""
-            Usage: GrapeTD.SchemaGen [--check] [--root <repository>]
+            Usage: GrapeTD.SchemaGen [--check | --inventory | --compare <previous-repository>] [--root <repository>]
 
             Verifies schemas/manifest.json (size, SHA-256 and git blob SHA-1 of every pinned
             schema) and regenerates:
@@ -158,6 +171,8 @@ internal static class Program
             Without --check the tool writes only files whose content changed. With --check it
             verifies that the checked-in generated sources match the pinned inputs and that no
             extra *.g.cs files exist in the generated directories.
+            With --inventory it prints the pinned API methods, constructors and updates as TSV.
+            With --compare it reports added, removed and changed declarations from both verified schemas.
 
             Exit codes: 0 success, 1 invalid inputs or stale generated sources, 2 usage error.
             """);
@@ -168,6 +183,8 @@ internal static class Program
     private sealed class Options
     {
         public bool Check { get; private set; }
+        public bool Inventory { get; private set; }
+        public string? CompareRoot { get; private set; }
         public bool ShowHelp { get; private set; }
         public string? Root { get; private set; }
 
@@ -181,6 +198,14 @@ internal static class Program
                 {
                     case "--check":
                         options.Check = true;
+                        break;
+                    case "--inventory":
+                        options.Inventory = true;
+                        break;
+                    case "--compare":
+                        if (index + 1 >= args.Length || args[index + 1].StartsWith('-'))
+                            throw new UsageException("--compare requires a previous repository path.");
+                        options.CompareRoot = args[++index];
                         break;
                     case "--help" or "-h":
                         options.ShowHelp = true;
@@ -201,6 +226,8 @@ internal static class Program
                         throw new UsageException($"Unknown argument '{argument}'.");
                 }
             }
+            if ((options.Check ? 1 : 0) + (options.Inventory ? 1 : 0) + (options.CompareRoot is null ? 0 : 1) > 1)
+                throw new UsageException("--check, --inventory and --compare are mutually exclusive.");
             return options;
         }
     }

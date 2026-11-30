@@ -55,7 +55,7 @@ internal sealed class TlField(string name, TlType type, int? flagBit, int flagWo
 }
 
 internal sealed class TlConstructor(string name, uint id, IReadOnlyList<TlField> fields, string result, bool manual,
-    bool isFunction)
+    bool isFunction, string? typeParameter = null)
 {
     public string Name { get; } = name;
     public uint Id { get; } = id;
@@ -63,6 +63,9 @@ internal sealed class TlConstructor(string name, uint id, IReadOnlyList<TlField>
     public string Result { get; } = result;
     public bool Manual { get; } = manual;
     public bool IsFunction { get; } = isFunction;
+
+    /// <summary>The <c>{X:Type}</c> parameter of a generic function, if any.</summary>
+    public string? TypeParameter { get; } = typeParameter;
 
     public TlField? Find(string fieldName)
     {
@@ -120,9 +123,14 @@ internal sealed class TlSchema
     {
         var constructors = new List<TlConstructor>();
         bool functions = false;
+        // The pinned service schema is the only input that carries the core scalar/vector aliases and
+        // the ID-less TLS transport declarations. They are recognised and skipped deliberately;
+        // every other declaration shape must be understood or generation stops.
+        bool serviceSchema = text.Contains("vector {t:Type} # [ t ] = Vector t;", StringComparison.Ordinal);
         string[] lines = text.Split('\n');
         for (int index = 0; index < lines.Length; ++index)
         {
+            int line = index + 1;
             string raw = lines[index].TrimEnd('\r');
             string trimmed = raw.Trim();
             if (trimmed.StartsWith("---functions---", StringComparison.Ordinal))
@@ -135,6 +143,8 @@ internal sealed class TlSchema
                 functions = false;
                 continue;
             }
+            if (trimmed.StartsWith("---", StringComparison.Ordinal))
+                throw Malformed(source, line, $"unknown section marker '{trimmed}'.");
             bool manual = trimmed.StartsWith("//", StringComparison.Ordinal);
             if (manual)
             {
@@ -147,67 +157,135 @@ internal sealed class TlSchema
             int comment = trimmed.IndexOf("//", StringComparison.Ordinal);
             if (comment >= 0)
                 trimmed = trimmed[..comment].TrimEnd();
-            if (trimmed.Length == 0 || trimmed.StartsWith("---", StringComparison.Ordinal))
+            if (trimmed.Length == 0)
                 continue;
 
             int semicolon = trimmed.LastIndexOf(';');
             if (semicolon < 0)
-                continue;
-            string declaration = trimmed[..semicolon];
+                throw Malformed(source, line, $"declaration is missing ';': '{trimmed}'.");
+            if (trimmed[(semicolon + 1)..].Trim().Length != 0)
+                throw Malformed(source, line, "unexpected text after the declaration ';'.");
+            string declaration = trimmed[..semicolon].Trim();
             int equals = declaration.IndexOf('=');
             if (equals < 0)
-                continue;
+                throw Malformed(source, line, $"declaration has no '=': '{declaration}'.");
+            if (declaration.IndexOf('=', equals + 1) >= 0)
+                throw Malformed(source, line, $"declaration has more than one '=': '{declaration}'.");
+            string result = declaration[(equals + 1)..].Trim();
+            if (result.Length == 0)
+                throw Malformed(source, line, "declaration has no result type.");
+            string signature = declaration[..equals].Trim();
 
             string name;
             string fieldText;
             uint id;
+            string? typeParameter = null;
             int hash = declaration.IndexOf('#');
-            if (hash > 0)
+            if (hash >= 0)
             {
+                if (serviceSchema && IsCoreDeclaration(signature, result))
+                    continue;
                 name = declaration[..hash].Trim();
+                if (!IsIdentifier(name))
+                    throw Malformed(source, line, $"malformed constructor name '{name}'.");
                 string afterHash = declaration[(hash + 1)..equals];
                 string[] tokens = afterHash.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries);
                 if (tokens.Length == 0 || !IsHexId(tokens[0]))
-                    continue; // Core declarations such as "vector {t:Type} # [ t ] = Vector t;" carry no ID.
+                    throw Malformed(source, line, $"constructor '{name}' has no hexadecimal identifier.");
                 id = uint.Parse(tokens[0], NumberStyles.HexNumber, CultureInfo.InvariantCulture);
                 int idStart = afterHash.IndexOf(tokens[0], StringComparison.Ordinal) + tokens[0].Length;
                 fieldText = afterHash[idStart..];
+            }
+            else if (serviceSchema && IsCoreDeclaration(signature, result))
+            {
+                continue;
             }
             else if (manual)
             {
                 // The pinned manual "message" declaration carries no constructor ID.
                 int space = declaration.IndexOf(' ', StringComparison.Ordinal);
                 if (space <= 0)
-                    continue;
+                    throw Malformed(source, line, $"malformed manual declaration '{declaration}'.");
                 name = declaration[..space].Trim();
+                if (!IsIdentifier(name))
+                    throw Malformed(source, line, $"malformed constructor name '{name}'.");
                 fieldText = declaration[(space + 1)..equals];
                 id = 0;
             }
-            else
+            else if (serviceSchema && IsServiceDeclaration(signature, result))
             {
                 continue;
             }
-            if (!IsIdentifier(name))
+            else
+            {
+                throw Malformed(source, line, $"declaration '{declaration}' has no constructor identifier.");
+            }
+            if (result == "Vector t" && string.Equals(name, "vector", StringComparison.Ordinal)
+                && string.Equals(fieldText.Trim(), "{t:Type} # [ t ]", StringComparison.Ordinal))
+            {
+                // The pinned API vector core declaration keeps its ID for ApiEmitter.RequireVectorId.
+                constructors.Add(new TlConstructor(name, id, [], "Vector", manual, functions));
                 continue;
+            }
+            if (result.Contains(' ') || result.Contains('\t'))
+                throw Malformed(source, line, $"unsupported result shape '{result}'.");
 
             var fields = new List<TlField>();
             foreach (string token in fieldText.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries))
             {
-                if (token.StartsWith('{') && token.EndsWith('}'))
+                if (token.StartsWith('{'))
+                {
+                    if (!token.EndsWith('}'))
+                        throw Malformed(source, line, $"malformed type parameter '{token}'.");
+                    if (typeParameter is not null)
+                        throw Malformed(source, line, "declaration has more than one type parameter.");
+                    if (fields.Count != 0)
+                        throw Malformed(source, line, "type parameter must precede the fields.");
+                    typeParameter = ParseTypeParameter(token, source, line);
                     continue;
+                }
                 if (!token.Contains(':', StringComparison.Ordinal))
-                    continue; // Remaining tokens of the core vector declaration.
-                fields.Add(ParseField(token, source, index + 1));
+                    throw Malformed(source, line, $"malformed field '{token}'.");
+                fields.Add(ParseField(token, source, line));
             }
-
-            string result = declaration[(equals + 1)..].Trim();
-            int resultEnd = result.IndexOf(' ');
-            if (resultEnd >= 0)
-                result = result[..resultEnd];
-            constructors.Add(new TlConstructor(name, id, fields, result, manual, functions));
+            if (typeParameter is not null && !functions)
+                throw Malformed(source, line, "type parameter is only supported on functions.");
+            constructors.Add(new TlConstructor(name, id, fields, result, manual, functions, typeParameter));
         }
         return new TlSchema(source, constructors);
     }
+
+    private static bool IsCoreDeclaration(string declaration, string result) =>
+        (declaration == "int ?" && result == "Int")
+        || (declaration == "long ?" && result == "Long")
+        || (declaration == "double ?" && result == "Double")
+        || (declaration == "string ?" && result == "String")
+        || (declaration.StartsWith("vector {t:Type} # [ t ]", StringComparison.Ordinal) && result == "Vector t")
+        || (declaration == "int128 4*[ int ]" && result == "Int128")
+        || (declaration == "int256 8*[ int ]" && result == "Int256");
+
+    private static bool IsServiceDeclaration(string declaration, string result)
+    {
+        int space = declaration.IndexOf(' ', StringComparison.Ordinal);
+        string name = space < 0 ? declaration : declaration[..space];
+        return name.StartsWith("tls", StringComparison.Ordinal) && result is "TlsBlock" or "TlsClientHello";
+    }
+
+    private static string ParseTypeParameter(string token, string source, int line)
+    {
+        string inner = token[1..^1];
+        int colon = inner.IndexOf(':');
+        if (colon <= 0 || colon == inner.Length - 1)
+            throw Malformed(source, line, $"malformed type parameter '{token}'.");
+        string name = inner[..colon];
+        string kind = inner[(colon + 1)..];
+        if (!IsIdentifier(name) || !string.Equals(kind, "Type", StringComparison.Ordinal))
+            throw Malformed(source, line, $"malformed type parameter '{token}'.");
+        return name;
+    }
+
+    private static SchemaException Malformed(string source, int line, string message) =>
+        new($"{source}:{line}: {message}");
 
     public TlConstructor Require(string name)
     {
@@ -232,6 +310,10 @@ internal sealed class TlSchema
         string typeText = token[(colon + 1)..];
         int? flagBit = null;
         int flagWord = 0;
+        if (typeText.StartsWith("flags", StringComparison.Ordinal)
+            && !typeText.StartsWith("flags.", StringComparison.Ordinal)
+            && !typeText.StartsWith("flags2.", StringComparison.Ordinal))
+            throw new SchemaException($"{source}:{line}: unknown flag word in '{token}'.");
         if (typeText.StartsWith("flags.", StringComparison.Ordinal)
             || typeText.StartsWith("flags2.", StringComparison.Ordinal))
         {

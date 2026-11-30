@@ -20,6 +20,8 @@ public static class TypedSchemaVectors
         CheckInt256Requests();
         CheckDepthAndBounds();
         CheckEnvelope();
+        CheckGenericWrappers();
+        CheckSharedFlags();
         Console.WriteLine("Typed API schema vectors passed.");
     }
 
@@ -124,6 +126,11 @@ public static class TypedSchemaVectors
         int[] contacts = ContactsGetContactIDs.ReadResult(contactIds);
         Require(contacts.Length == 1 && contacts[0] == 42, "Wrong contacts.getContactIDs result.");
 
+        byte[] transcription = Convert.FromHexString("15C4B51C" + "02000000" + "02656E00" + "02727500");
+        string[] languages = MessagesGetTranscriptionLangs.ReadResult(transcription);
+        Require(languages.Length == 2 && languages[0] == "en" && languages[1] == "ru",
+            "Wrong messages.getTranscriptionLangs result.");
+
         byte[] badCount = Convert.FromHexString("15C4B51C" + "FFFFFF7F");
         Require(ThrowsInvalidData(() => MessagesReceivedQueue.ReadResult(badCount)), "Huge vector count was accepted.");
         byte[] impossible = Convert.FromHexString("15C4B51C" + "03000000" + "0100000000000000");
@@ -196,6 +203,7 @@ public static class TypedSchemaVectors
             Call = new InputGroupCall { Id = 1, AccessHash = 2 },
             JoinAs = new InputPeerSelf(),
             PublicKey = [1, 2, 3],
+            Block = [9, 9],
             Params = new DataJSON { Data = "{}" },
         };
         Require(ThrowsInvalidOperation(() => shortKey.Size()), "Short int256 was sized without complaint.");
@@ -252,6 +260,159 @@ public static class TypedSchemaVectors
             "IApiMethod<TResult>.Decode is not usable through the interface.");
     }
 
+    private static void CheckGenericWrappers()
+    {
+        var reset = new AuthResetAuthorizations();
+        byte[] boolTrue = Convert.FromHexString("B5757299");
+        byte[] boolFalse = Convert.FromHexString("379779BC");
+
+        var takeout = new InvokeWithTakeout<bool> { TakeoutId = 42, Query = reset };
+        byte[] expectedTakeout = Convert.FromHexString("2EFDA9AC" + "2A00000000000000" + "1A0DAB9F");
+        Require(takeout.Name == "invokeWithTakeout", "Wrong invokeWithTakeout name.");
+        Require(takeout.ConstructorId == 0xACA9FD2E, "Wrong invokeWithTakeout constructor.");
+        Require(takeout.Size() == expectedTakeout.Length, "Wrong invokeWithTakeout size.");
+        Require(Encode(takeout).AsSpan().SequenceEqual(expectedTakeout), "Wrong invokeWithTakeout bytes.");
+        Require(takeout.Decode(boolTrue), "invokeWithTakeout did not delegate a true result.");
+        Require(!takeout.Decode(boolFalse), "invokeWithTakeout did not delegate a false result.");
+        Require(ThrowsInvalidData(() => takeout.Decode(Convert.FromHexString("EFBEADDE"))),
+            "invokeWithTakeout accepted an unknown nested result.");
+        IApiMethod<bool> typed = takeout;
+        Require(typed.Decode(boolTrue), "IApiMethod<TResult> bridge lost the wrapper decoder.");
+
+        var init = new InitConnection<bool>
+        {
+            ApiId = 42,
+            DeviceModel = "d",
+            SystemVersion = "s",
+            AppVersion = "v",
+            SystemLangCode = "en",
+            LangPack = "",
+            LangCode = "ru",
+            Query = new InvokeWithTakeout<bool> { TakeoutId = 42, Query = reset },
+        };
+        var nested = new InvokeWithLayer<bool> { Layer = 234, Query = init };
+        byte[] expectedNested = Convert.FromHexString(
+            "0D0D9BDA" + "EA000000"
+            + "A95ECDC1" + "00000000" + "2A000000" + "01640000" + "01730000" + "01760000" + "02656E00"
+            + "00000000" + "02727500"
+            + "2EFDA9AC" + "2A00000000000000" + "1A0DAB9F");
+        Require(nested.Size() == expectedNested.Length, "Wrong nested generic wrapper size.");
+        Require(Encode(nested).AsSpan().SequenceEqual(expectedNested), "Wrong nested generic wrapper bytes.");
+        Require(nested.Decode(boolTrue), "Nested generic wrappers did not delegate the result decoder.");
+        IApiMethod bridge = nested;
+        Require(bridge.Name == "invokeWithLayer" && bridge.Size() == expectedNested.Length,
+            "IApiMethod bridge lost nested wrapper metadata.");
+
+        // All 11 pinned Layer 234 wrappers share one shape: prefix fields, a required nested query,
+        // and a decoder delegated to that query at any nesting depth.
+        var wrappers = new (IApiMethod<bool> Method, string Name, uint Id)[]
+        {
+            (new InvokeAfterMsg<bool> { MsgId = 1, Query = reset }, "invokeAfterMsg", 0xCB9F372D),
+            (new InvokeAfterMsgs<bool> { MsgIds = [1, 2], Query = reset }, "invokeAfterMsgs", 0x3DC4B4F0),
+            (new InitConnection<bool>
+            {
+                ApiId = 1, DeviceModel = "", SystemVersion = "", AppVersion = "", SystemLangCode = "",
+                LangPack = "", LangCode = "", Query = reset,
+            }, "initConnection", 0xC1CD5EA9),
+            (new InvokeWithLayer<bool> { Layer = 1, Query = reset }, "invokeWithLayer", 0xDA9B0D0D),
+            (new InvokeWithoutUpdates<bool> { Query = reset }, "invokeWithoutUpdates", 0xBF9459B7),
+            (new InvokeWithMessagesRange<bool>
+            {
+                Range = new MessageRange { MinId = 1, MaxId = 2 }, Query = reset,
+            }, "invokeWithMessagesRange", 0x365275F2),
+            (new InvokeWithTakeout<bool> { TakeoutId = 1, Query = reset }, "invokeWithTakeout", 0xACA9FD2E),
+            (new InvokeWithBusinessConnection<bool> { ConnectionId = "c", Query = reset },
+                "invokeWithBusinessConnection", 0xDD289F8E),
+            (new InvokeWithGooglePlayIntegrity<bool> { Nonce = "n", Token = "t", Query = reset },
+                "invokeWithGooglePlayIntegrity", 0x1DF92984),
+            (new InvokeWithApnsSecret<bool> { Nonce = "n", Secret = "s", Query = reset },
+                "invokeWithApnsSecret", 0x0DAE54F8),
+            (new InvokeWithReCaptcha<bool> { Token = "t", Query = reset }, "invokeWithReCaptcha", 0xADBB0F94),
+        };
+        foreach (var (method, name, id) in wrappers)
+        {
+            Require(method.Name == name, "Wrong wrapper name " + method.Name + ".");
+            Require(method.ConstructorId == id, "Wrong wrapper constructor for " + name + ".");
+            Require(method.Size() > 4, "Wrapper " + name + " has no nested query size.");
+            Require(method.Decode(boolTrue), "Wrapper " + name + " did not delegate its result decoder.");
+        }
+    }
+
+    private static void CheckSharedFlags()
+    {
+        var widget = new MessageMediaWidget
+        {
+            Width = 3,
+            Height = 4,
+            Payload = [9],
+            PublicData = "x",
+            PublicDataHash = 7,
+        };
+        byte[] expectedWidget = Convert.FromHexString(
+            "14F23822" + "08000000" + "03000000" + "04000000" + "01090000" + "01780000" + "0700000000000000");
+        Require(widget.EncodedSize() == expectedWidget.Length, "Wrong messageMediaWidget size.");
+        Require(Encode(widget).AsSpan().SequenceEqual(expectedWidget), "Wrong messageMediaWidget bytes.");
+        Require(MessageMediaBase.Read(expectedWidget) is MessageMediaWidget
+            { PublicData: "x", PublicDataHash: 7, Width: 3, Height: 4, Payload.Length: 1 },
+            "messageMediaWidget did not round-trip its shared flag.");
+        Require(ThrowsInvalidOperation(() => new MessageMediaWidget { PublicData = "x" }.EncodedSize()),
+            "messageMediaWidget accepted public_data without public_data_hash.");
+        Require(ThrowsInvalidOperation(() => Encode(new MessageMediaWidget { PublicDataHash = 1 })),
+            "messageMediaWidget accepted public_data_hash without public_data.");
+
+        var plainWidget = new MessageMediaWidget { Width = 1, Height = 1, Payload = [1, 2] };
+        byte[] plainBytes = Encode(plainWidget);
+        Require(BinaryPrimitives.ReadUInt32LittleEndian(plainBytes.AsSpan(4)) == 0,
+            "messageMediaWidget set a shared flag without either payload.");
+        Require(MessageMediaBase.Read(plainBytes) is MessageMediaWidget { PublicData: null, PublicDataHash: null },
+            "messageMediaWidget invented a shared flag on decode.");
+
+        var stream = new InputGroupCallStream
+        {
+            Call = new InputGroupCall { Id = 1, AccessHash = 2 },
+            TimeMs = 3,
+            Scale = 4,
+            VideoChannel = 5,
+            VideoQuality = 6,
+        };
+        byte[] expectedStream = Convert.FromHexString(
+            "2AA99805" + "01000000" + "0F84AAD8" + "0100000000000000" + "0200000000000000"
+            + "0300000000000000" + "04000000" + "05000000" + "06000000");
+        Require(stream.EncodedSize() == expectedStream.Length, "Wrong inputGroupCallStream size.");
+        Require(Encode(stream).AsSpan().SequenceEqual(expectedStream), "Wrong inputGroupCallStream bytes.");
+        Require(InputFileLocationBase.Read(expectedStream) is InputGroupCallStream
+            { VideoChannel: 5, VideoQuality: 6, Scale: 4, TimeMs: 3 },
+            "inputGroupCallStream did not round-trip its shared flag.");
+        Require(ThrowsInvalidOperation(() => new InputGroupCallStream { VideoChannel = 5 }.EncodedSize()),
+            "inputGroupCallStream accepted video_channel without video_quality.");
+        Require(ThrowsInvalidOperation(() => Encode(new InputGroupCallStream { VideoQuality = 6 })),
+            "inputGroupCallStream accepted video_quality without video_channel.");
+
+        var replies = new MessageReplies { Comments = true, Replies = 1, RepliesPts = 2, ChannelId = 5 };
+        byte[] expectedReplies = Convert.FromHexString(
+            "C20FD683" + "01000000" + "01000000" + "02000000" + "0500000000000000");
+        Require(replies.EncodedSize() == expectedReplies.Length, "Wrong messageReplies size.");
+        Require(Encode(replies).AsSpan().SequenceEqual(expectedReplies), "Wrong messageReplies bytes.");
+        Require(MessageReplies.Read(expectedReplies) is { Comments: true, ChannelId: 5, Replies: 1, RepliesPts: 2 },
+            "messageReplies did not round-trip its true marker and payload.");
+        Require(ThrowsInvalidOperation(() => new MessageReplies { Comments = true }.EncodedSize()),
+            "messageReplies accepted comments without channel_id.");
+        Require(ThrowsInvalidOperation(() => Encode(new MessageReplies { ChannelId = 5 })),
+            "messageReplies accepted channel_id without the comments marker.");
+
+        var join = new PhoneJoinGroupCall
+        {
+            Call = new InputGroupCall { Id = 1, AccessHash = 2 },
+            JoinAs = new InputPeerSelf(),
+            PublicKey = [.. Enumerable.Range(0, 32).Select(index => (byte)index)],
+            Params = new DataJSON { Data = "{}" },
+        };
+        Require(ThrowsInvalidOperation(() => join.Size()),
+            "phone.joinGroupCall accepted its shared flag without block.");
+        Require(ThrowsInvalidOperation(() => Encode(join)),
+            "phone.joinGroupCall wrote its shared flag without block.");
+    }
+
     private static byte[] Encode(IApiMethod method)
     {
         byte[] buffer = new byte[method.Size()];
@@ -276,6 +437,33 @@ public static class TypedSchemaVectors
         var writer = new TlWriter(buffer);
         value.Encode(ref writer);
         Require(writer.Written == buffer.Length, "Writer length differs from EncodedSize() for DcOption.");
+        return buffer;
+    }
+
+    private static byte[] Encode(MessageMediaWidget value)
+    {
+        byte[] buffer = new byte[value.EncodedSize()];
+        var writer = new TlWriter(buffer);
+        value.Encode(ref writer);
+        Require(writer.Written == buffer.Length, "Writer length differs from EncodedSize() for MessageMediaWidget.");
+        return buffer;
+    }
+
+    private static byte[] Encode(InputGroupCallStream value)
+    {
+        byte[] buffer = new byte[value.EncodedSize()];
+        var writer = new TlWriter(buffer);
+        value.Encode(ref writer);
+        Require(writer.Written == buffer.Length, "Writer length differs from EncodedSize() for InputGroupCallStream.");
+        return buffer;
+    }
+
+    private static byte[] Encode(MessageReplies value)
+    {
+        byte[] buffer = new byte[value.EncodedSize()];
+        var writer = new TlWriter(buffer);
+        value.Encode(ref writer);
+        Require(writer.Written == buffer.Length, "Writer length differs from EncodedSize() for MessageReplies.");
         return buffer;
     }
 

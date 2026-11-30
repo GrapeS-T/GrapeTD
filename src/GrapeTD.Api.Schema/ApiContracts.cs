@@ -34,6 +34,13 @@ public interface IStaticApiMethod<TResult> : IApiMethod<TResult>
     static abstract TResult ReadResult(ReadOnlySpan<byte> body);
 }
 
+/// <summary>Authorization-scoped entities carried directly by a decoded API value.</summary>
+internal interface IApiResultPeers
+{
+    ReadOnlySpan<UserBase> Users { get; }
+    ReadOnlySpan<ChatBase> Chats { get; }
+}
+
 /// <summary>The initConnection payload shared by every account session.</summary>
 public sealed class ApiConnectionInit
 {

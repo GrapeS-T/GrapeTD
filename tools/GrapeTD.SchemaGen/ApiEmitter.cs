@@ -9,6 +9,14 @@ internal static class ApiEmitter
     private const uint KnownBoolFalseId = 0xBC799737;
     private const uint KnownVectorId = 0x1CB5C415;
 
+    private sealed class FlagGroup(int word, int bit)
+    {
+        public int Word { get; } = word;
+        public int Bit { get; } = bit;
+        public List<TlField> Fields { get; } = [];
+        public bool HasPayload => Fields.Any(item => item.Type.Kind != TlKind.True);
+    }
+
     private static readonly string[] RequiredMethods =
     [
         "help.getConfig",
@@ -208,10 +216,14 @@ internal static class ApiEmitter
     private static void EmitMethod(StringBuilder sb, ApiModel model, ApiMethodInfo method)
     {
         var function = method.Function;
-        string result = ResultType(model, method.ResultType);
+        bool wrapper = method.Query is not null;
+        string result = wrapper ? "TResult" : ResultType(model, method.ResultType);
+        string declaration = wrapper
+            ? $"{method.ClassName}<TResult> : IApiMethod<TResult>"
+            : $"{method.ClassName} : IStaticApiMethod<{result}>";
         ApiModel.ValidateProperties(method.ClassName, function, method: true);
         CodeText.Line(sb, $"/// <summary>{function.Name}#{function.Id.ToString("x8", CultureInfo.InvariantCulture)}.</summary>");
-        CodeText.Line(sb, $"public sealed class {method.ClassName} : IStaticApiMethod<{result}>");
+        CodeText.Line(sb, $"public sealed class {declaration}");
         CodeText.Line(sb, "{");
         CodeText.Line(sb, $"    public string Name => \"{function.Name}\";");
         CodeText.Line(sb, $"    public uint ConstructorId => 0x{function.Id:X8}u;");
@@ -228,12 +240,20 @@ internal static class ApiEmitter
         EmitWriteBody(sb, model, function, method.ClassName, 2, writeConstructorId: true, method: true);
         CodeText.Line(sb, "    }");
         CodeText.Blank(sb);
-        CodeText.Line(sb, $"    public {result} Decode(ReadOnlySpan<byte> body) => ReadResult(body);");
-        CodeText.Blank(sb);
-        CodeText.Line(sb, $"    public static {result} ReadResult(ReadOnlySpan<byte> body)");
-        CodeText.Line(sb, "    {");
-        EmitResultRead(sb, model, method.ResultType, 2);
-        CodeText.Line(sb, "    }");
+        if (method.Query is { } query)
+        {
+            string property = ApiModel.PropertyName(method.ClassName, function, query, method: true);
+            CodeText.Line(sb, $"    public TResult Decode(ReadOnlySpan<byte> body) => {property}.Decode(body);");
+        }
+        else
+        {
+            CodeText.Line(sb, $"    public {result} Decode(ReadOnlySpan<byte> body) => ReadResult(body);");
+            CodeText.Blank(sb);
+            CodeText.Line(sb, $"    public static {result} ReadResult(ReadOnlySpan<byte> body)");
+            CodeText.Line(sb, "    {");
+            EmitResultRead(sb, model, method.ResultType, 2);
+            CodeText.Line(sb, "    }");
+        }
         CodeText.Line(sb, "}");
     }
 
@@ -339,9 +359,13 @@ internal static class ApiEmitter
         var constructor = root.Constructors[0];
         ApiModel.ValidateProperties(root.ClassName, constructor, method: false);
         CodeText.Line(sb, $"/// <summary>{constructor.Name}#{constructor.Id.ToString("x8", CultureInfo.InvariantCulture)}.</summary>");
-        CodeText.Line(sb, $"public sealed class {root.ClassName}");
+        var users = PeerVector(constructor, "users", "User");
+        var chats = PeerVector(constructor, "chats", "Chat");
+        string interfaces = users is not null || chats is not null ? " : IApiResultPeers" : "";
+        CodeText.Line(sb, $"public sealed class {root.ClassName}{interfaces}");
         CodeText.Line(sb, "{");
         EmitProperties(sb, model, constructor, root.ClassName, method: false);
+        EmitPeerProjection(sb, constructor, root.ClassName, users, chats);
         CodeText.Blank(sb);
         CodeText.Line(sb, "    public int EncodedSize()");
         CodeText.Line(sb, "    {");
@@ -372,9 +396,13 @@ internal static class ApiEmitter
         string derived = CodeText.TypeName(constructor.Name);
         ApiModel.ValidateProperties(derived, constructor, method: false);
         CodeText.Line(sb, $"/// <summary>{constructor.Name}#{constructor.Id.ToString("x8", CultureInfo.InvariantCulture)}.</summary>");
-        CodeText.Line(sb, $"public sealed class {derived} : {root.ClassName}");
+        var users = PeerVector(constructor, "users", "User");
+        var chats = PeerVector(constructor, "chats", "Chat");
+        string interfaces = users is not null || chats is not null ? ", IApiResultPeers" : "";
+        CodeText.Line(sb, $"public sealed class {derived} : {root.ClassName}{interfaces}");
         CodeText.Line(sb, "{");
         EmitProperties(sb, model, constructor, derived, method: false);
+        EmitPeerProjection(sb, constructor, derived, users, chats);
         CodeText.Blank(sb);
         CodeText.Line(sb, "    public override int EncodedSize()");
         CodeText.Line(sb, "    {");
@@ -392,6 +420,24 @@ internal static class ApiEmitter
         EmitInitializer(sb, constructor, derived, 2);
         CodeText.Line(sb, "    }");
         CodeText.Line(sb, "}");
+    }
+
+    private static TlField? PeerVector(TlConstructor constructor, string fieldName, string elementName)
+    {
+        var field = constructor.Find(fieldName);
+        return field?.Type is { Kind: TlKind.Vector, Element.Kind: TlKind.Named } vector && vector.Element!.Name == elementName
+            ? field : null;
+    }
+
+    private static void EmitPeerProjection(StringBuilder sb, TlConstructor constructor, string className, TlField? users, TlField? chats)
+    {
+        if (users is null && chats is null)
+            return;
+        string userArray = users is null ? "default" : ApiModel.PropertyName(className, constructor, users, method: false);
+        string chatArray = chats is null ? "default" : ApiModel.PropertyName(className, constructor, chats, method: false);
+        CodeText.Blank(sb);
+        CodeText.Line(sb, $"    ReadOnlySpan<UserBase> IApiResultPeers.Users => {userArray};");
+        CodeText.Line(sb, $"    ReadOnlySpan<ChatBase> IApiResultPeers.Chats => {chatArray};");
     }
 
     private static void EmitPublicRead(StringBuilder sb, string className)
@@ -414,7 +460,8 @@ internal static class ApiEmitter
                 continue;
             string property = ApiModel.PropertyName(className, constructor, field, method);
             string type = ApiModel.PropertyType(model, field.Type, field.FlagBit is not null);
-            CodeText.Line(sb, $"    public {type} {property} {{ get; init; }}{PropertyInitializer(field)}");
+            string required = field.Type.Kind == TlKind.Generic ? "required " : "";
+            CodeText.Line(sb, $"    public {required}{type} {property} {{ get; init; }}{PropertyInitializer(field)}");
         }
     }
 
@@ -479,7 +526,9 @@ internal static class ApiEmitter
         CodeText.Line(sb, $"{ind}}};");
     }
 
-    private static string FlagsVariable(TlField field) => field.FlagWord == 0 ? "flags" : "flags2";
+    private static string FlagsVariable(TlField field) => FlagsVariable(field.FlagWord);
+
+    private static string FlagsVariable(int word) => word == 0 ? "flags" : "flags2";
 
     private static string Global(string typeName) => "global::GrapeTD.Api.Schema." + typeName;
 
@@ -500,15 +549,17 @@ internal static class ApiEmitter
     private static void EmitSizeBody(StringBuilder sb, ApiModel model, TlConstructor constructor, string className, int indent, bool method)
     {
         string ind = CodeText.Indent(indent);
+        var groups = FlagGroups(constructor);
         CodeText.Line(sb, $"{ind}int size = 4;");
         foreach (var field in constructor.Fields)
         {
             if (field.Type.Kind == TlKind.Flags)
-            {
                 CodeText.Line(sb, $"{ind}size = checked(size + 4);");
-                continue;
-            }
-            if (field.Type.Kind == TlKind.True)
+        }
+        EmitFlagSetup(sb, model, constructor, className, groups, method, ind, sizeOnly: true);
+        foreach (var field in constructor.Fields)
+        {
+            if (field.Type.Kind is TlKind.Flags or TlKind.True)
                 continue;
             string property = ApiModel.PropertyName(className, constructor, field, method: method);
             if (field.FlagBit is null)
@@ -516,16 +567,88 @@ internal static class ApiEmitter
                 EmitSizeAdd(sb, model, field.Type, property, ind);
                 continue;
             }
-            string presence = ApiModel.IsNullableValueType(field.Type)
-                ? $"{property}.HasValue"
-                : $"{property} is not null";
-            CodeText.Line(sb, $"{ind}if ({presence})");
+            FlagGroup group = GroupFor(groups, field);
+            CodeText.Line(sb, $"{ind}if ({FlagLocal(group)})");
             CodeText.Line(sb, $"{ind}{{");
-            EmitSizeAdd(sb, model, field.Type, property, ind + "    ");
+            EmitSizeAdd(sb, model, field.Type, ValueExpression(field, property), ind + "    ");
             CodeText.Line(sb, $"{ind}}}");
         }
         CodeText.Line(sb, $"{ind}return size;");
     }
+
+    private static void EmitFlagSetup(StringBuilder sb, ApiModel model, TlConstructor constructor, string className,
+        List<FlagGroup> groups, bool method, string ind, bool sizeOnly)
+    {
+        foreach (var group in groups)
+        {
+            var expressions = group.Fields
+                .Select(field => PresenceExpression(field,
+                    ApiModel.PropertyName(className, constructor, field, method)))
+                .ToList();
+            if (sizeOnly && !group.HasPayload)
+            {
+                for (int index = 1; index < expressions.Count; ++index)
+                    EmitFlagMismatch(sb, constructor, group, expressions[0], expressions[index], ind);
+                continue;
+            }
+            string flag = FlagLocal(group);
+            CodeText.Line(sb, $"{ind}bool {flag} = {expressions[0]};");
+            for (int index = 1; index < expressions.Count; ++index)
+                EmitFlagMismatch(sb, constructor, group, flag, expressions[index], ind);
+            if (!sizeOnly)
+                CodeText.Line(sb, $"{ind}if ({flag}) {FlagsVariable(group.Word)} |= 1 << {group.Bit};");
+        }
+    }
+
+    private static void EmitFlagMismatch(StringBuilder sb, TlConstructor constructor, FlagGroup group,
+        string left, string right, string ind)
+    {
+        string names = string.Join(", ", group.Fields.Select(field => field.Name));
+        CodeText.Line(sb, $"{ind}if ({left} != ({right}))");
+        CodeText.Line(sb, $"{ind}    throw new InvalidOperationException("
+            + $"\"{constructor.Name}: {FlagsVariable(group.Word)}.{group.Bit} requires {names} to be set together.\");");
+    }
+
+    private static List<FlagGroup> FlagGroups(TlConstructor constructor)
+    {
+        var groups = new List<FlagGroup>();
+        foreach (var field in constructor.Fields)
+        {
+            if (field.FlagBit is not int bit)
+                continue;
+            FlagGroup? group = null;
+            foreach (var candidate in groups)
+            {
+                if (candidate.Word == field.FlagWord && candidate.Bit == bit)
+                {
+                    group = candidate;
+                    break;
+                }
+            }
+            if (group is null)
+            {
+                group = new FlagGroup(field.FlagWord, bit);
+                groups.Add(group);
+            }
+            group.Fields.Add(field);
+        }
+        return groups;
+    }
+
+    private static FlagGroup GroupFor(List<FlagGroup> groups, TlField field) =>
+        groups.First(group => group.Word == field.FlagWord && group.Bit == field.FlagBit);
+
+    private static string FlagLocal(FlagGroup group) => $"flag{group.Word}_{group.Bit}";
+
+    private static string PresenceExpression(TlField field, string property) =>
+        field.Type.Kind == TlKind.True
+            ? property
+            : ApiModel.IsNullableValueType(field.Type) ? $"{property}.HasValue" : $"{property} is not null";
+
+    private static string ValueExpression(TlField field, string property) =>
+        field.Type.Kind != TlKind.True && ApiModel.IsNullableValueType(field.Type)
+            ? property + ".GetValueOrDefault()"
+            : property + "!";
 
     private static void EmitSizeAdd(StringBuilder sb, ApiModel model, TlType type, string property, string ind)
     {
@@ -546,6 +669,7 @@ internal static class ApiEmitter
             TlKind.Bytes => $"TlWriter.SizeOfBytes({property}.Length)",
             TlKind.Vector => $"ApiVectors.SizeV{ApiModel.VectorKey(type.Element!)}({property})",
             TlKind.Named => $"{property}.EncodedSize()",
+            TlKind.Generic => $"{property}.Size()",
             _ => throw new SchemaException($"Cannot size TL type {type}."),
         };
         CodeText.Line(sb, $"{ind}size = checked(size + {expression});");
@@ -555,29 +679,13 @@ internal static class ApiEmitter
         bool writeConstructorId, bool method)
     {
         string ind = CodeText.Indent(indent);
+        var groups = FlagGroups(constructor);
         foreach (var field in constructor.Fields)
         {
             if (field.Type.Kind == TlKind.Flags)
                 CodeText.Line(sb, $"{ind}int {FlagsVariable(field)} = 0;");
         }
-        foreach (var field in constructor.Fields)
-        {
-            if (field.FlagBit is not int bit || field.Type.Kind == TlKind.True)
-                continue;
-            string property = ApiModel.PropertyName(className, constructor, field, method: method);
-            string presence = ApiModel.IsNullableValueType(field.Type)
-                ? $"{property}.HasValue"
-                : $"{property} is not null";
-            CodeText.Line(sb, $"{ind}if ({presence}) {FlagsVariable(field)} |= 1 << {bit};");
-        }
-        foreach (var field in constructor.Fields)
-        {
-            if (field.Type.Kind == TlKind.True && field.FlagBit is int trueBit)
-            {
-                string property = ApiModel.PropertyName(className, constructor, field, method: method);
-                CodeText.Line(sb, $"{ind}if ({property}) {FlagsVariable(field)} |= 1 << {trueBit};");
-            }
-        }
+        EmitFlagSetup(sb, model, constructor, className, groups, method, ind, sizeOnly: false);
         if (writeConstructorId)
             CodeText.Line(sb, $"{ind}writer.WriteUInt32(0x{constructor.Id:X8}u);");
         foreach (var field in constructor.Fields)
@@ -595,13 +703,10 @@ internal static class ApiEmitter
                 EmitWriteStatement(sb, field.Type, property, ind);
                 continue;
             }
-            string presence = ApiModel.IsNullableValueType(field.Type)
-                ? $"{property}.HasValue"
-                : $"{property} is not null";
-            CodeText.Line(sb, $"{ind}if ({presence})");
+            FlagGroup group = GroupFor(groups, field);
+            CodeText.Line(sb, $"{ind}if ({FlagLocal(group)})");
             CodeText.Line(sb, $"{ind}{{");
-            EmitWriteStatement(sb, field.Type, ApiModel.IsNullableValueType(field.Type) ? property + ".Value" : property,
-                ind + "    ");
+            EmitWriteStatement(sb, field.Type, ValueExpression(field, property), ind + "    ");
             CodeText.Line(sb, $"{ind}}}");
         }
     }
@@ -625,6 +730,7 @@ internal static class ApiEmitter
             TlKind.Bool => $"ApiWire.WriteBool(ref writer, {accessor});",
             TlKind.Vector => $"ApiVectors.WriteV{ApiModel.VectorKey(type.Element!)}(ref writer, {accessor});",
             TlKind.Named => $"{accessor}.Encode(ref writer);",
+            TlKind.Generic => $"{accessor}.Write(ref writer);",
             _ => throw new SchemaException($"Cannot write TL type {type}."),
         };
         CodeText.Line(sb, $"{ind}{statement}");

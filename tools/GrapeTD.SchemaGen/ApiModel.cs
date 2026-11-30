@@ -10,12 +10,13 @@ internal sealed class ApiRoot(string name, string className, IReadOnlyList<TlCon
     public int MinSize { get; set; } = 4;
 }
 
-/// <summary>A concrete non-generic API method and the class generated for it.</summary>
-internal sealed class ApiMethodInfo(TlConstructor function, string className, TlType resultType)
+/// <summary>An API method with either a concrete result or a decoder supplied by its nested query.</summary>
+internal sealed class ApiMethodInfo(TlConstructor function, string className, TlType resultType, TlField? query)
 {
     public TlConstructor Function { get; } = function;
     public string ClassName { get; } = className;
     public TlType ResultType { get; } = resultType;
+    public TlField? Query { get; } = query;
 }
 
 /// <summary>One vector element shape that needs a shared reader/sizer/writer.</summary>
@@ -38,6 +39,7 @@ internal sealed class ApiModel
     private static readonly HashSet<string> ReservedClassNames = new(StringComparer.Ordinal)
     {
         "ApiCodec", "ApiWire", "ApiRpc", "ApiConnectionInit", "IApiMethod", "IStaticApiMethod",
+        "IApiResultPeers",
     };
 
     private static readonly HashSet<string> DtoReservedProperties = new(StringComparer.Ordinal)
@@ -100,20 +102,39 @@ internal sealed class ApiModel
         var methods = new List<ApiMethodInfo>();
         foreach (var function in api.Functions)
         {
-            if (HasGeneric(function))
-                continue;
-            TlType result = TlSchema.ParseTypeText(function.Result, api.Source);
-            if (!IsSupportedResult(result, rootByName))
-                throw new SchemaException($"{function.Name}: unsupported result type {function.Result}.");
+            ValidateFlags(function, function.Name);
+            TlField? query = null;
             foreach (var field in function.Fields)
-                RequireFieldType(field.Type, rootByName, $"{function.Name}.{field.Name}");
-            methods.Add(new ApiMethodInfo(function, CodeText.TypeName(function.Name), result));
+            {
+                if (field.Type.Kind != TlKind.Generic)
+                    RequireFieldType(field.Type, rootByName, $"{function.Name}.{field.Name}");
+                else if (query is null && field.FlagBit is null && function.TypeParameter is not null
+                         && field.Type.Name == function.TypeParameter)
+                    query = field;
+                else
+                    throw new SchemaException($"{function.Name}: cannot derive the result decoder from {field.Name}.");
+            }
+            if (query is null)
+            {
+                if (function.TypeParameter is not null)
+                    throw new SchemaException($"{function.Name}: generic type parameter has no query field.");
+            }
+            else if (!string.Equals(function.Result, function.TypeParameter, StringComparison.Ordinal))
+            {
+                throw new SchemaException(
+                    $"{function.Name}: generic query result '{function.Result}' does not match {{{function.TypeParameter}:Type}}.");
+            }
+            TlType result = query?.Type ?? TlSchema.ParseTypeText(function.Result, api.Source);
+            if (query is null && !IsSupportedResult(result, rootByName))
+                throw new SchemaException($"{function.Name}: unsupported result type {function.Result}.");
+            methods.Add(new ApiMethodInfo(function, CodeText.TypeName(function.Name), result, query));
         }
 
         foreach (var root in roots)
         {
             foreach (var constructor in root.Constructors)
             {
+                ValidateFlags(constructor, constructor.Name);
                 foreach (var field in constructor.Fields)
                     RequireFieldType(field.Type, rootByName, $"{constructor.Name}.{field.Name}");
             }
@@ -193,6 +214,7 @@ internal sealed class ApiModel
         TlKind.Bytes => optional ? "byte[]?" : "byte[]",
         TlKind.Bool => optional ? "bool?" : "bool",
         TlKind.True => "bool",
+        TlKind.Generic => "IApiMethod<TResult>",
         TlKind.Vector => ElementType(model, type.Element!) + "[]" + (optional ? "?" : ""),
         TlKind.Named when IsInt256(type) => optional ? "byte[]?" : "byte[]",
         TlKind.Named => model.RequireRoot(type.Name).ClassName + (optional ? "?" : ""),
@@ -231,15 +253,40 @@ internal sealed class ApiModel
         }
     }
 
-    private static bool HasGeneric(TlConstructor constructor)
+    private static void ValidateFlags(TlConstructor constructor, string context)
     {
-        if (constructor.Result.StartsWith('!'))
-            return true;
-        foreach (var field in constructor.Fields)
-            if (field.Type.Kind == TlKind.Generic)
-                return true;
-        return false;
+        var declared = new Dictionary<int, int>();
+        for (int index = 0; index < constructor.Fields.Count; ++index)
+        {
+            var field = constructor.Fields[index];
+            if (field.Type.Kind != TlKind.Flags)
+                continue;
+            if (field.FlagBit is not null)
+                throw new SchemaException($"{context}.{field.Name}: a flags word cannot be conditional.");
+            string expected = FlagsName(field.FlagWord);
+            if (!string.Equals(field.Name, expected, StringComparison.Ordinal))
+                throw new SchemaException($"{context}.{field.Name}: flag word must be named '{expected}'.");
+            if (!declared.TryAdd(field.FlagWord, index))
+                throw new SchemaException($"{context}.{field.Name}: flag word is declared twice.");
+        }
+        for (int index = 0; index < constructor.Fields.Count; ++index)
+        {
+            var field = constructor.Fields[index];
+            if (field.Type.Kind == TlKind.Flags)
+                continue;
+            if (field.Type.Kind == TlKind.True && field.FlagBit is null)
+                throw new SchemaException($"{context}.{field.Name}: unconditional true has no wire form.");
+            if (field.FlagBit is not int)
+                continue;
+            if (!declared.TryGetValue(field.FlagWord, out int flagsIndex))
+                throw new SchemaException(
+                    $"{context}.{field.Name}: flag word '{FlagsName(field.FlagWord)}' is not declared.");
+            if (index < flagsIndex)
+                throw new SchemaException($"{context}.{field.Name}: conditional field precedes its flags word.");
+        }
     }
+
+    private static string FlagsName(int word) => word == 0 ? "flags" : "flags2";
 
     private static bool IsSupportedResult(TlType type, IReadOnlyDictionary<string, ApiRoot> roots) => type.Kind switch
     {

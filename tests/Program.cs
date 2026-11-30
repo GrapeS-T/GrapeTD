@@ -3,6 +3,41 @@ using GrapeTD.MtProto.Schema;
 using GrapeTD.Tests;
 using GrapeTD.Tl;
 
+if (args.Length != 0)
+{
+    foreach (string suite in args)
+    {
+        switch (suite)
+        {
+            case "schema":
+                CheckServiceCodecs();
+                CheckApiCodecs();
+                ApiConfigVectors.Run();
+                TypedSchemaVectors.Run();
+                break;
+            case "routing": ClientPolicyVectors.Run(); break;
+            case "storage": await StorageVectors.RunAsync(); break;
+            case "updates": await UpdateVectors.RunAsync(); break;
+            case "rpc": await RpcVectors.RunAsync(); break;
+            case "media": MediaVectors.Run(); break;
+            case "auth": AuthorizationVectors.Run(); break;
+            case "workflows": ClientWorkflowVectors.Run(); break;
+            case "secret": SecretChatVectors.Run(); break;
+            case "calls":
+                CallVectors.Run();
+                await CallVectors.CheckMediaStartupAsync(overflow: false);
+                await CallVectors.CheckMediaStartupAsync(overflow: true);
+                await GroupCallVectors.RunAsync();
+                break;
+            default:
+                Console.Error.WriteLine($"Unknown vector group: {suite}");
+                return 2;
+        }
+    }
+    Console.WriteLine("Selected vector groups passed.");
+    return 0;
+}
+
 TlVectors.Run();
 CryptoVectors.Run();
 SrpVectors.Run();
@@ -16,7 +51,16 @@ await Socks5Vectors.RunAsync();
 await StorageVectors.RunAsync();
 await UpdateVectors.RunAsync();
 await RpcVectors.RunAsync();
-Console.WriteLine("TL, service, API, crypto, RPC, client policy, transport, storage and Updates vectors passed.");
+MediaVectors.Run();
+AuthorizationVectors.Run();
+ClientWorkflowVectors.Run();
+SecretChatVectors.Run();
+CallVectors.Run();
+await CallVectors.CheckMediaStartupAsync(overflow: false);
+await CallVectors.CheckMediaStartupAsync(overflow: true);
+await GroupCallVectors.RunAsync();
+Console.WriteLine("TL, service, API, crypto, RPC, client policy, transport, storage, Updates, media, authorization, workflow, secret chat and call vectors passed.");
+return 0;
 
 static void CheckServiceCodecs()
 {

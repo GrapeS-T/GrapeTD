@@ -12,9 +12,10 @@ if (args is ["--version"])
     return 0;
 }
 
-if (args is not ["first", _, _] and not ["resume", _, _])
+if (args is not ["first", _, _, _] and not ["resume", _, _, _] ||
+    !Guid.TryParseExact(args[3], "N", out Guid runId) || runId == Guid.Empty)
 {
-    Console.Error.WriteLine("Usage: GrapeTD.AccountSmoke <first|resume> <snapshot-file> <peer-username>");
+    Console.Error.WriteLine("Usage: GrapeTD.AccountSmoke <first|resume> <snapshot-file> <peer-username> <run-id:32-hex>");
     return 2;
 }
 
@@ -42,10 +43,7 @@ try
         SessionKeyProtector = protector,
     });
     client.Raw.SnapshotSaveFailed += error => Console.Error.WriteLine($"Snapshot rejected ({error.GetType().Name}).");
-    var confirmedUpdate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-    using var messageSubscription = client.On<UpdateNewMessage>(_ => confirmedUpdate.TrySetResult());
-    using var shortSubscription = client.On<UpdateShortMessage>(_ => confirmedUpdate.TrySetResult());
-    using var sentSubscription = client.On<UpdateShortSentMessage>(_ => confirmedUpdate.TrySetResult());
+    string text = $"GrapeTD MTProto smoke check {runId:N}";
     if (args[0] == "first")
     {
         Console.Write("Phone number: ");
@@ -66,17 +64,53 @@ try
         if (result is not SignedIn)
             throw new InvalidOperationException("Telegram did not authorize the smoke account.");
         var recipient = await client.ResolveUsernameAsync(args[2], cancellationToken: stop.Token);
-        await client.SendMessageAsync(recipient, "GrapeTD MTProto smoke check", cancellationToken: stop.Token);
-        await confirmedUpdate.Task.WaitAsync(TimeSpan.FromSeconds(30), stop.Token);
-        Console.WriteLine("Signed in with 2FA, sent text and received an update.");
+        var confirmed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        void ObserveMessage(MessageBase payload)
+        {
+            if (payload is Message { Out: true } message && message.MessageValue == text)
+                confirmed.TrySetResult();
+        }
+        using var messageSubscription = client.On<UpdateNewMessage>(update => ObserveMessage(update.Message));
+        using var channelSubscription = client.On<UpdateNewChannelMessage>(update => ObserveMessage(update.Message));
+        using var shortSubscription = client.On<UpdateShortMessage>(update =>
+        {
+            if (update.Out && update.Message == text)
+                confirmed.TrySetResult();
+        });
+        await using var sentSubscription = client.Updates.Subscribe<UpdateShortSentMessage>();
+        var reply = await client.SendMessageAsync(recipient, text, cancellationToken: stop.Token);
+        using var updateDeadline = CancellationTokenSource.CreateLinkedTokenSource(stop.Token);
+        updateDeadline.CancelAfter(TimeSpan.FromSeconds(30));
+        if (reply is UpdateShortSentMessage sentReply)
+        {
+            while ((await sentSubscription.ReadAsync(updateDeadline.Token)).Payload.Id != sentReply.Id) { }
+        }
+        else
+        {
+            await confirmed.Task.WaitAsync(updateDeadline.Token);
+        }
+        Console.WriteLine("Signed in with 2FA and observed the update for the smoke message.");
     }
     else
     {
         if (await store.LoadAsync(stop.Token) is null)
             throw new InvalidOperationException("No existing account snapshot was found.");
         var peer = await client.ResolveUsernameAsync(args[2], cancellationToken: stop.Token);
-        _ = await client.GetHistoryAsync(peer, limit: 10, cancellationToken: stop.Token);
-        Console.WriteLine("History opened from the saved authorization without signing in again.");
+        var history = await client.GetHistoryAsync(peer, limit: 100, cancellationToken: stop.Token);
+        MessageBase[] messages = history switch
+        {
+            MessagesMessages page => page.Messages,
+            MessagesMessagesSlice page => page.Messages,
+            MessagesChannelMessages page => page.Messages,
+            _ => throw new InvalidOperationException("Telegram returned no history page."),
+        };
+        int count = messages.Count(payload => payload is Message { Out: true } message && message.MessageValue == text);
+        if (count != 1)
+        {
+            Console.Error.WriteLine($"Expected one smoke message in recent history; found {count}.");
+            return 1;
+        }
+        Console.WriteLine("Found exactly one smoke message in history using the saved authorization.");
     }
     return 0;
 }

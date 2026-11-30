@@ -10,6 +10,8 @@
 | Updates и хранение | Задержать запись снимка, нарушить последовательность одного канала | ACK продолжаются; checkpoint не опережает подтверждение. Восстановление одного канала не блокирует остальные |
 | Опубликованный клиент | Запустить Native AOT-бинарник на выбранном RID | Для первого среза получен `help.getConfig`. Для релиза пройден пользовательский сценарий ниже |
 
+Отдельные группы векторов можно запустить без сетевых сценариев: `dotnet run --project tests/GrapeTD.Vectors.csproj -c Release -- schema routing storage updates`. Передай только группы, затронутые изменением.
+
 ## Что зафиксировать перед сетевым прогоном
 
 - Версию .NET SDK, RID и фактическую команду публикации. Команды для проверочного клиента приведены в [первом сетевом срезе](first-slice.md).
@@ -29,8 +31,9 @@
 ```sh
 dotnet publish samples/GrapeTD.AccountSmoke -c Release -r linux-x64 -o local/account-smoke
 ./local/account-smoke/GrapeTD.AccountSmoke --version
-./local/account-smoke/GrapeTD.AccountSmoke first local/smoke-session.bin "$PEER_USERNAME"
-./local/account-smoke/GrapeTD.AccountSmoke resume local/smoke-session.bin "$PEER_USERNAME"
+RUN_ID=$(openssl rand -hex 16)
+./local/account-smoke/GrapeTD.AccountSmoke first local/smoke-session.bin "$PEER_USERNAME" "$RUN_ID"
+./local/account-smoke/GrapeTD.AccountSmoke resume local/smoke-session.bin "$PEER_USERNAME" "$RUN_ID"
 ```
 
-Перед запуском задай локально `GRAPETD_API_ID`, `GRAPETD_API_HASH`, `GRAPETD_DC_ID`, `GRAPETD_ENDPOINT` (`IP:порт` производственного DC), `GRAPETD_DEVICE_MODEL` и `GRAPETD_SNAPSHOT_KEY` (случайный ключ из 32 байт в hex, одинаковый между запусками и хранимый отдельно от снимка). Используй аккаунт с 2FA и разрешённый для проверки диалог. `first` интерактивно запросит номер, код и пароль, отправит одно текстовое сообщение и дождётся Updates. `resume` не запрашивает вход и не отправляет сообщения: он открывает историю того же диалога с сохранённой авторизацией. `--version` подтверждает только запуск бинарника.
+Перед запуском задай локально `GRAPETD_API_ID`, `GRAPETD_API_HASH`, `GRAPETD_DC_ID`, `GRAPETD_ENDPOINT` (`IP:порт` производственного DC), `GRAPETD_DEVICE_MODEL` и `GRAPETD_SNAPSHOT_KEY` (случайный ключ из 32 байт в hex, одинаковый между запусками и хранимый отдельно от снимка). Используй тестовый аккаунт с 2FA и разрешённый диалог, в котором контрольное сообщение останется среди последних 100 сообщений. Для каждой новой пары запусков создай новый `RUN_ID`, а внутри пары используй те же диалог, ID прогона и путь к снимку. `first` запрашивает вход, отправляет одно сообщение с ID прогона и ждёт соответствующего обновления. `resume` не запрашивает вход и ничего не отправляет; он завершается ошибкой, если в странице истории нет ровно одного контрольного сообщения. `--version` подтверждает только запуск бинарника.

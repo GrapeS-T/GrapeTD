@@ -33,11 +33,13 @@ catch (OperationCanceledException) when (deadline.IsCancellationRequested)
     return 1;
 }
 catch (Exception error) when (error is IOException or InvalidDataException or System.Net.Sockets.SocketException or
-    System.Security.Cryptography.CryptographicException or RpcErrorException or TimeoutException)
+    System.Security.Cryptography.CryptographicException or RpcErrorException or RpcOutcomeUnknownException or
+    RpcNotSentException or TimeoutException)
 {
     Console.Error.WriteLine(error switch
     {
         RpcErrorException rpc => $"Telegram rejected getConfig (RPC code {rpc.Code}).",
+        RpcOutcomeUnknownException unknown => $"Telegram bootstrap outcome is unknown ({unknown.Reason}).",
         TransportErrorException transport => $"Telegram transport error ({transport.WireCode}).",
         _ => $"Telegram bootstrap failed ({error.GetType().Name}).",
     });

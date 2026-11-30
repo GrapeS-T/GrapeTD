@@ -16,6 +16,20 @@ public sealed class DcAuthContext
     /// <summary>256-byte authorization key for this DC.</summary>
     public byte[] AuthKey { get; }
 
+    /// <summary>
+    /// Rebuilds a context from persisted state. The authorization key is copied, so the caller keeps
+    /// ownership of <paramref name="authKey"/>.
+    /// </summary>
+    public static DcAuthContext Restore(ReadOnlySpan<byte> authKey, long salt, long clockOffsetSeconds)
+    {
+        if (authKey.Length != 256)
+            throw new ArgumentException("MTProto authorization key must be 256 bytes.", nameof(authKey));
+        return new DcAuthContext(authKey.ToArray(), salt, clockOffsetSeconds);
+    }
+
+    /// <summary>Coherent server salt and clock offset snapshot, for persisting and for a session actor.</summary>
+    public (long ServerSalt, long ClockOffsetSeconds) SaltAndClock => (ServerSalt, ClockOffsetSeconds);
+
     /// <summary>Initial server salt derived from the handshake nonces.</summary>
     public long ServerSalt { get; }
 

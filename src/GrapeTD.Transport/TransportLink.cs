@@ -50,7 +50,10 @@ public sealed class TransportLink : IDisposable
     }
 
     /// <summary>Connects a TCP Intermediate link to <paramref name="endpoint"/>.</summary>
-    /// <param name="endpoint">The DC endpoint to connect to.</param>
+    /// <param name="endpoint">
+    /// The DC endpoint to connect to directly; use <see cref="ConnectAsync(TransportRoute, int, int, CancellationToken)"/>
+    /// when a route, including a SOCKS5 proxy, must be honored.
+    /// </param>
     /// <param name="maxFrameBytes">
     /// Largest frame body accepted or sent, excluding the four-byte length prefix. Valid range is
     /// four bytes through <see cref="int.MaxValue"/> rounded down to a multiple of four.
@@ -68,7 +71,8 @@ public sealed class TransportLink : IDisposable
     {
         ArgumentNullException.ThrowIfNull(endpoint);
         ValidateLimits(maxFrameBytes, maxInFlightBytes);
-        return ConnectCoreAsync(endpoint, maxFrameBytes, maxInFlightBytes, ArrayPool<byte>.Shared, ct);
+        return ConnectCoreAsync(
+            new TransportRoute(endpoint), maxFrameBytes, maxInFlightBytes, ArrayPool<byte>.Shared, ct);
     }
 
     internal static ValueTask<TransportLink> ConnectAsync(
@@ -77,7 +81,32 @@ public sealed class TransportLink : IDisposable
         ArgumentNullException.ThrowIfNull(endpoint);
         ArgumentNullException.ThrowIfNull(pool);
         ValidateLimits(maxFrameBytes, maxInFlightBytes);
-        return ConnectCoreAsync(endpoint, maxFrameBytes, maxInFlightBytes, pool, ct);
+        return ConnectCoreAsync(
+            new TransportRoute(endpoint), maxFrameBytes, maxInFlightBytes, pool, ct);
+    }
+
+    /// <summary>Connects a TCP Intermediate link over <paramref name="route"/>.</summary>
+    /// <remarks>
+    /// The route is validated before any socket is opened. A direct route connects to
+    /// <see cref="TransportRoute.Destination"/>. A route with a mandatory SOCKS5 proxy first completes
+    /// the proxy handshake and CONNECT tunnel, and only then writes the Intermediate identifier through
+    /// that tunnel. A proxy or credential failure throws and is never retried as a direct connection.
+    /// </remarks>
+    /// <param name="route">The validated destination and optional mandatory proxy.</param>
+    /// <param name="maxFrameBytes">
+    /// Largest frame body accepted or sent, excluding the four-byte length prefix. Valid range is
+    /// four bytes through <see cref="int.MaxValue"/> rounded down to a multiple of four.
+    /// </param>
+    /// <param name="maxInFlightBytes">Byte budget for received frames; see the direct overload.</param>
+    /// <param name="ct">Cancels the connection attempt, including the proxy handshake.</param>
+    /// <exception cref="ArgumentException">The route is not a usable destination or proxy.</exception>
+    /// <exception cref="IOException">The proxy refused, rejected credentials, or broke the handshake.</exception>
+    public static ValueTask<TransportLink> ConnectAsync(
+        TransportRoute route, int maxFrameBytes, int maxInFlightBytes, CancellationToken ct)
+    {
+        ArgumentNullException.ThrowIfNull(route);
+        ValidateLimits(maxFrameBytes, maxInFlightBytes);
+        return ConnectCoreAsync(route, maxFrameBytes, maxInFlightBytes, ArrayPool<byte>.Shared, ct);
     }
 
     /// <summary>Sends one frame body, prefixing it with the little-endian length.</summary>
@@ -232,12 +261,21 @@ public sealed class TransportLink : IDisposable
     }
 
     private static async ValueTask<TransportLink> ConnectCoreAsync(
-        IPEndPoint endpoint, int maxFrameBytes, int maxInFlightBytes, ArrayPool<byte> pool, CancellationToken ct)
+        TransportRoute route, int maxFrameBytes, int maxInFlightBytes, ArrayPool<byte> pool, CancellationToken ct)
     {
-        var socket = new Socket(endpoint.AddressFamily, SocketType.Stream, ProtocolType.Tcp) { NoDelay = true };
+        // Route problems surface before a socket exists; a failed mandatory proxy never degrades to direct.
+        route.Validate();
+        IPEndPoint contact = route.Proxy ?? route.Destination;
+        var socket = new Socket(contact.AddressFamily, SocketType.Stream, ProtocolType.Tcp) { NoDelay = true };
         try
         {
-            await socket.ConnectAsync(endpoint, ct).ConfigureAwait(false);
+            await socket.ConnectAsync(contact, ct).ConfigureAwait(false);
+            if (route.HasProxy)
+            {
+                await Socks5.ConnectAsync(socket, route, ct).ConfigureAwait(false);
+            }
+
+            // Only after the tunnel is established is the Intermediate identifier sent inside it.
             await SendAllAsync(socket, TransportIdentifier, ct).ConfigureAwait(false);
         }
         catch

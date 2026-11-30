@@ -1,5 +1,8 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <ItemGroup>
+    <InternalsVisibleTo Include="GrapeTD.Vectors" />
+  </ItemGroup>
+  <ItemGroup>
     <ProjectReference Include="../GrapeTD.Crypto/GrapeTD.Crypto.csproj" />
     <ProjectReference Include="../GrapeTD.MtProto.Schema/GrapeTD.MtProto.Schema.csproj" />
     <ProjectReference Include="../GrapeTD.Transport/GrapeTD.Transport.csproj" />

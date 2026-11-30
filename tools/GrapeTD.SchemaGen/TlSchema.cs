@@ -54,13 +54,15 @@ internal sealed class TlField(string name, TlType type, int? flagBit, int flagWo
     public int FlagWord { get; } = flagWord;
 }
 
-internal sealed class TlConstructor(string name, uint id, IReadOnlyList<TlField> fields, string result, bool manual)
+internal sealed class TlConstructor(string name, uint id, IReadOnlyList<TlField> fields, string result, bool manual,
+    bool isFunction)
 {
     public string Name { get; } = name;
     public uint Id { get; } = id;
     public IReadOnlyList<TlField> Fields { get; } = fields;
     public string Result { get; } = result;
     public bool Manual { get; } = manual;
+    public bool IsFunction { get; } = isFunction;
 
     public TlField? Find(string fieldName)
     {
@@ -76,6 +78,9 @@ internal sealed class TlSchema
 {
     private readonly Dictionary<string, TlConstructor> _byName;
     private readonly Dictionary<string, List<TlConstructor>> _byResult;
+    private readonly List<TlConstructor> _constructors = [];
+    private readonly List<TlConstructor> _data = [];
+    private readonly List<TlConstructor> _functions = [];
 
     private TlSchema(string source, List<TlConstructor> constructors)
     {
@@ -84,6 +89,8 @@ internal sealed class TlSchema
         _byResult = new Dictionary<string, List<TlConstructor>>(StringComparer.Ordinal);
         foreach (var constructor in constructors)
         {
+            _constructors.Add(constructor);
+            (constructor.IsFunction ? _functions : _data).Add(constructor);
             if (_byName.TryGetValue(constructor.Name, out var existing))
             {
                 if (existing.Id != constructor.Id)
@@ -103,14 +110,31 @@ internal sealed class TlSchema
 
     public string Source { get; }
 
+    public IReadOnlyList<TlConstructor> Constructors => _constructors;
+
+    public IReadOnlyList<TlConstructor> DataConstructors => _data;
+
+    public IReadOnlyList<TlConstructor> Functions => _functions;
+
     public static TlSchema Parse(string text, string source)
     {
         var constructors = new List<TlConstructor>();
+        bool functions = false;
         string[] lines = text.Split('\n');
         for (int index = 0; index < lines.Length; ++index)
         {
             string raw = lines[index].TrimEnd('\r');
             string trimmed = raw.Trim();
+            if (trimmed.StartsWith("---functions---", StringComparison.Ordinal))
+            {
+                functions = true;
+                continue;
+            }
+            if (trimmed.StartsWith("---types---", StringComparison.Ordinal))
+            {
+                functions = false;
+                continue;
+            }
             bool manual = trimmed.StartsWith("//", StringComparison.Ordinal);
             if (manual)
             {
@@ -180,7 +204,7 @@ internal sealed class TlSchema
             int resultEnd = result.IndexOf(' ');
             if (resultEnd >= 0)
                 result = result[..resultEnd];
-            constructors.Add(new TlConstructor(name, id, fields, result, manual));
+            constructors.Add(new TlConstructor(name, id, fields, result, manual, functions));
         }
         return new TlSchema(source, constructors);
     }
@@ -227,6 +251,8 @@ internal sealed class TlSchema
             flagWord = 1;
         return new TlField(name, type, flagBit, flagWord);
     }
+
+    internal static TlType ParseTypeText(string text, string source) => ParseType(text, source, 0);
 
     private static TlType ParseType(string text, string source, int line)
     {

@@ -9,6 +9,48 @@ internal static class ApiEmitter
     private const uint KnownBoolFalseId = 0xBC799737;
     private const uint KnownVectorId = 0x1CB5C415;
 
+    private static readonly string[] RequiredMethods =
+    [
+        "help.getConfig",
+        "auth.sendCode",
+        "auth.signIn",
+        "auth.checkPassword",
+        "auth.exportAuthorization",
+        "auth.importAuthorization",
+        "auth.exportLoginToken",
+        "auth.importLoginToken",
+        "account.getPassword",
+        "messages.sendMessage",
+        "messages.getHistory",
+        "messages.getPeerDialogs",
+        "updates.getState",
+        "updates.getDifference",
+        "updates.getChannelDifference",
+        "contacts.resolveUsername",
+    ];
+
+    private static readonly string[] RequiredRoots =
+    [
+        "Config",
+        "DcOption",
+        "InputPeer",
+        "Peer",
+        "User",
+        "Chat",
+        "Update",
+        "Updates",
+        "auth.SentCode",
+        "auth.Authorization",
+        "account.Password",
+        "InputCheckPasswordSRP",
+        "messages.Messages",
+        "messages.PeerDialogs",
+        "updates.State",
+        "updates.Difference",
+        "updates.ChannelDifference",
+        "contacts.ResolvedPeer",
+    ];
+
     public static uint RequireVectorId(TlSchema api)
     {
         var vector = api.Require("vector");
@@ -19,510 +61,572 @@ internal static class ApiEmitter
 
     public static string Emit(Manifest manifest, TlSchema api)
     {
-        var config = api.Require("config");
-        var dcOption = api.Require("dcOption");
-        var initConnection = api.Require("initConnection");
-        var invokeWithLayer = api.Require("invokeWithLayer");
-        var getConfig = api.Require("help.getConfig");
+        uint vectorId = RequireVectorId(api);
         var boolTrue = api.Require("boolTrue");
         var boolFalse = api.Require("boolFalse");
-        var reactions = api.WithResult("Reaction");
-
-        RequireResult(config, "Config");
-        RequireResult(dcOption, "DcOption");
-        RequireResult(getConfig, "Config");
-        RequireResult(initConnection, "X");
-        RequireResult(invokeWithLayer, "X");
-        RequireResult(boolTrue, "Bool");
-        RequireResult(boolFalse, "Bool");
         if (boolTrue.Id != KnownBoolTrueId || boolFalse.Id != KnownBoolFalseId)
             throw new SchemaException("api Bool constructors differ from the TL boolTrue/boolFalse constants.");
-        if (reactions.Count == 0)
-            throw new SchemaException("api has no constructors with result Reaction.");
 
-        RequireFlagsField(config);
-        RequireFlagsField(dcOption);
-        if (config.Fields.Count < 40)
-            throw new SchemaException($"config has only {config.Fields.Count} fields; expected the full configuration.");
-        RequireVectorField(config, "dc_options", "DcOption");
-        RequireField(config, "test_mode", TlKind.Bool);
-        RequireField(config, "reactions_default", TlKind.Named, flagBit: 15, namedType: "Reaction");
-        RequireField(config, "autologin_token", TlKind.String, flagBit: 16);
-
-        RequireField(dcOption, "ipv6", TlKind.True, flagBit: 0);
-        RequireField(dcOption, "media_only", TlKind.True, flagBit: 1);
-        RequireField(dcOption, "tcpo_only", TlKind.True, flagBit: 2);
-        RequireField(dcOption, "cdn", TlKind.True, flagBit: 3);
-        RequireField(dcOption, "static", TlKind.True, flagBit: 4);
-        RequireField(dcOption, "this_port_only", TlKind.True, flagBit: 5);
-        RequireField(dcOption, "id", TlKind.Int);
-        RequireField(dcOption, "ip_address", TlKind.String);
-        RequireField(dcOption, "port", TlKind.Int);
-        RequireField(dcOption, "secret", TlKind.Bytes, flagBit: 10);
-
-        if (getConfig.Fields.Count != 0)
-            throw new SchemaException("help.getConfig must not take arguments.");
-        RequireField(initConnection, "flags", TlKind.Flags);
-        RequireField(initConnection, "api_id", TlKind.Int);
-        RequireField(initConnection, "device_model", TlKind.String);
-        RequireField(initConnection, "system_version", TlKind.String);
-        RequireField(initConnection, "app_version", TlKind.String);
-        RequireField(initConnection, "system_lang_code", TlKind.String);
-        RequireField(initConnection, "lang_pack", TlKind.String);
-        RequireField(initConnection, "lang_code", TlKind.String);
-        RequireField(initConnection, "proxy", TlKind.Named, flagBit: 0, namedType: "InputClientProxy");
-        RequireField(initConnection, "params", TlKind.Named, flagBit: 1, namedType: "JSONValue");
-        RequireField(initConnection, "query", TlKind.Generic, namedType: "X");
-        RequireField(invokeWithLayer, "layer", TlKind.Int);
-        RequireField(invokeWithLayer, "query", TlKind.Generic, namedType: "X");
-
-        var allowedConfigNames = new HashSet<string>(StringComparer.Ordinal) { "DcOption", "Reaction" };
-        ValidateFields(config, allowedConfigNames, api);
-        ValidateFields(dcOption, [], api);
-        var reactionClassNames = new HashSet<string>(StringComparer.Ordinal);
-        foreach (var reaction in reactions)
+        foreach (string method in RequiredMethods)
         {
-            ValidateFields(reaction, [], api);
-            string className = CodeText.Pascal(reaction.Name);
-            if (!reactionClassNames.Add(className))
-                throw new SchemaException($"Reaction constructor '{reaction.Name}' collides on class name '{className}'.");
+            var function = api.Require(method);
+            if (!function.IsFunction)
+                throw new SchemaException($"'{method}' is not in the functions section.");
         }
 
-        int dcOptionMinSize = MinSize(TlType.Named("DcOption"), api);
+        var model = ApiModel.Build(api);
+        foreach (string root in RequiredRoots)
+            model.RequireRoot(root);
 
-        var sb = new StringBuilder();
+        var sb = new StringBuilder(8_000_000);
         CodeText.Header(sb, manifest);
         CodeText.Line(sb, "using GrapeTD.Tl;");
         CodeText.Blank(sb);
         CodeText.Line(sb, "namespace GrapeTD.Api.Schema;");
         CodeText.Blank(sb);
-        CodeText.Line(sb, "/// <summary>Typed API codec for the bootstrap slice.</summary>");
-        CodeText.Line(sb, "public static class ApiCodec");
-        CodeText.Line(sb, "{");
-        CodeText.Line(sb, $"    /// <summary>API layer pinned by schemas/manifest.json.</summary>");
-        CodeText.Line(sb, $"    public const int Layer = {manifest.Layer.ToString(CultureInfo.InvariantCulture)};");
+        EmitApiCodec(sb, manifest, model);
         CodeText.Blank(sb);
-        EmitConstants(sb, config, dcOption, initConnection, invokeWithLayer, getConfig, boolTrue, boolFalse, reactions);
-        EmitWriteGetConfig(sb);
-        EmitReadConfig(sb, config);
-        EmitDcOptionVectorReader(sb, dcOptionMinSize);
-        EmitDcOptionReader(sb, dcOption);
-        EmitReactionReader(sb, reactions);
-        EmitBoolReader(sb);
-        CodeText.Line(sb, "}");
-        CodeText.Blank(sb);
-        EmitConfigClass(sb, config);
-        CodeText.Blank(sb);
-        EmitDcOptionClass(sb, dcOption);
-        CodeText.Blank(sb);
-        EmitReactionClasses(sb, reactions);
+        EmitApiVectors(sb, model, vectorId);
+        foreach (var method in model.Methods)
+        {
+            CodeText.Blank(sb);
+            EmitMethod(sb, model, method);
+        }
+        foreach (var root in model.Roots)
+        {
+            CodeText.Blank(sb);
+            EmitRoot(sb, model, root);
+        }
         return sb.ToString();
     }
 
-    private static void EmitConstants(StringBuilder sb, TlConstructor config, TlConstructor dcOption,
-        TlConstructor initConnection, TlConstructor invokeWithLayer, TlConstructor getConfig,
-        TlConstructor boolTrue, TlConstructor boolFalse, IReadOnlyList<TlConstructor> reactions)
+    private static void EmitApiCodec(StringBuilder sb, Manifest manifest, ApiModel model)
     {
-        CodeText.Line(sb, $"    private const uint ConfigId = {Manifest.FormatId(config.Id)};");
-        CodeText.Line(sb, $"    private const uint DcOptionId = {Manifest.FormatId(dcOption.Id)};");
-        CodeText.Line(sb, $"    private const uint VectorId = {Manifest.FormatId(KnownVectorId)};");
-        CodeText.Line(sb, $"    private const uint GetConfigId = {Manifest.FormatId(getConfig.Id)};");
-        CodeText.Line(sb, $"    private const uint InitConnectionId = {Manifest.FormatId(initConnection.Id)};");
-        CodeText.Line(sb, $"    private const uint InvokeWithLayerId = {Manifest.FormatId(invokeWithLayer.Id)};");
-        CodeText.Line(sb, $"    private const uint BoolTrueId = {Manifest.FormatId(boolTrue.Id)};");
-        CodeText.Line(sb, $"    private const uint BoolFalseId = {Manifest.FormatId(boolFalse.Id)};");
-        foreach (var reaction in reactions)
-            CodeText.Line(sb, $"    private const uint {CodeText.Pascal(reaction.Name)}Id = {Manifest.FormatId(reaction.Id)};");
+        string getConfig = CodeText.TypeName("help.getConfig");
+        CodeText.Line(sb, "/// <summary>Typed API codec for the pinned layer and the bootstrap slice.</summary>");
+        CodeText.Line(sb, "public static class ApiCodec");
+        CodeText.Line(sb, "{");
+        CodeText.Line(sb, "    /// <summary>API layer pinned by schemas/manifest.json.</summary>");
+        CodeText.Line(sb, $"    public const int Layer = {manifest.Layer.ToString(CultureInfo.InvariantCulture)};");
         CodeText.Blank(sb);
-    }
-
-    private static void EmitWriteGetConfig(StringBuilder sb)
-    {
         CodeText.Line(sb, "    /// <summary>Writes invokeWithLayer(initConnection(help.getConfig)) without proxy or params.</summary>");
         CodeText.Line(sb, "    public static byte[] WriteGetConfig(int apiId, string deviceModel, string systemVersion, string appVersion,");
         CodeText.Line(sb, "        string systemLangCode, string langPack, string langCode)");
-        CodeText.Line(sb, "    {");
-        CodeText.Line(sb, "        int size = checked(24");
-        CodeText.Line(sb, "            + TlWriter.SizeOfString(deviceModel)");
-        CodeText.Line(sb, "            + TlWriter.SizeOfString(systemVersion)");
-        CodeText.Line(sb, "            + TlWriter.SizeOfString(appVersion)");
-        CodeText.Line(sb, "            + TlWriter.SizeOfString(systemLangCode)");
-        CodeText.Line(sb, "            + TlWriter.SizeOfString(langPack)");
-        CodeText.Line(sb, "            + TlWriter.SizeOfString(langCode));");
-        CodeText.Line(sb, "        var buffer = new byte[size];");
-        CodeText.Line(sb, "        var writer = new TlWriter(buffer);");
-        CodeText.Line(sb, "        writer.WriteUInt32(InvokeWithLayerId);");
-        CodeText.Line(sb, "        writer.WriteInt32(Layer);");
-        CodeText.Line(sb, "        writer.WriteUInt32(InitConnectionId);");
-        CodeText.Line(sb, "        writer.WriteInt32(0);");
-        CodeText.Line(sb, "        writer.WriteInt32(apiId);");
-        CodeText.Line(sb, "        writer.WriteString(deviceModel);");
-        CodeText.Line(sb, "        writer.WriteString(systemVersion);");
-        CodeText.Line(sb, "        writer.WriteString(appVersion);");
-        CodeText.Line(sb, "        writer.WriteString(systemLangCode);");
-        CodeText.Line(sb, "        writer.WriteString(langPack);");
-        CodeText.Line(sb, "        writer.WriteString(langCode);");
-        CodeText.Line(sb, "        writer.WriteUInt32(GetConfigId);");
-        CodeText.Line(sb, "        if (writer.Written != buffer.Length)");
-        CodeText.Line(sb, "            throw new InvalidOperationException(\"TL writer size mismatch for help.getConfig.\");");
-        CodeText.Line(sb, "        return buffer;");
-        CodeText.Line(sb, "    }");
+        CodeText.Line(sb, $"        => ApiRpc.WriteInitialQuery<{getConfig}, Config>(new {getConfig}(), new ApiConnectionInit(apiId, deviceModel,");
+        CodeText.Line(sb, "            systemVersion, appVersion, systemLangCode, langPack, langCode));");
         CodeText.Blank(sb);
-    }
-
-    private static void EmitReadConfig(StringBuilder sb, TlConstructor config)
-    {
         CodeText.Line(sb, "    /// <summary>Reads the boxed config result of help.getConfig and requires the whole body.</summary>");
-        CodeText.Line(sb, "    public static Config ReadConfig(ReadOnlySpan<byte> body)");
-        CodeText.Line(sb, "    {");
-        CodeText.Line(sb, "        var reader = new TlReader(body);");
-        CodeText.Line(sb, "        if (reader.ReadUInt32() != ConfigId)");
-        CodeText.Line(sb, "            throw new InvalidDataException(\"TL body does not contain a config constructor.\");");
-        CodeText.Line(sb, "        int flags = reader.ReadInt32();");
-        EmitLocals(sb, config, indent: 2);
-        CodeText.Line(sb, "        reader.RequireEnd();");
-        EmitInitializer(sb, config, "Config", indent: 2);
-        CodeText.Line(sb, "    }");
-        CodeText.Blank(sb);
+        CodeText.Line(sb, "    public static Config ReadConfig(ReadOnlySpan<byte> body) => Config.Read(body);");
+        CodeText.Line(sb, "}");
     }
 
-    private static void EmitDcOptionVectorReader(StringBuilder sb, int minSize)
+    private static void EmitApiVectors(StringBuilder sb, ApiModel model, uint vectorId)
     {
-        CodeText.Line(sb, "    private static DcOption[] ReadDcOptionVector(ref TlReader reader)");
-        CodeText.Line(sb, "    {");
-        CodeText.Line(sb, "        if (reader.ReadUInt32() != VectorId)");
-        CodeText.Line(sb, "            throw new InvalidDataException(\"TL body does not contain a vector of dcOption.\");");
-        CodeText.Line(sb, $"        int count = reader.ReadCount({minSize.ToString(CultureInfo.InvariantCulture)});");
-        CodeText.Line(sb, "        var items = new DcOption[count];");
-        CodeText.Line(sb, "        for (int index = 0; index < count; ++index)");
-        CodeText.Line(sb, "            items[index] = ReadDcOption(ref reader);");
-        CodeText.Line(sb, "        return items;");
-        CodeText.Line(sb, "    }");
-        CodeText.Blank(sb);
-    }
-
-    private static void EmitDcOptionReader(StringBuilder sb, TlConstructor dcOption)
-    {
-        CodeText.Line(sb, "    private static DcOption ReadDcOption(ref TlReader reader)");
-        CodeText.Line(sb, "    {");
-        CodeText.Line(sb, "        if (reader.ReadUInt32() != DcOptionId)");
-        CodeText.Line(sb, "            throw new InvalidDataException(\"TL body does not contain a dcOption constructor.\");");
-        CodeText.Line(sb, "        int flags = reader.ReadInt32();");
-        EmitLocals(sb, dcOption, indent: 2);
-        EmitInitializer(sb, dcOption, "DcOption", indent: 2);
-        CodeText.Line(sb, "    }");
-        CodeText.Blank(sb);
-    }
-
-    private static void EmitReactionReader(StringBuilder sb, IReadOnlyList<TlConstructor> reactions)
-    {
-        CodeText.Line(sb, "    private static Reaction ReadReaction(ref TlReader reader)");
-        CodeText.Line(sb, "    {");
-        CodeText.Line(sb, "        uint id = reader.ReadUInt32();");
-        CodeText.Line(sb, "        switch (id)");
-        CodeText.Line(sb, "        {");
-        foreach (var reaction in reactions)
+        CodeText.Line(sb, "internal static class ApiVectors");
+        CodeText.Line(sb, "{");
+        bool first = true;
+        foreach (var vector in model.Vectors)
         {
-            string className = CodeText.Pascal(reaction.Name);
-            CodeText.Line(sb, $"            case {className}Id:");
-            CodeText.Line(sb, "            {");
-            bool hasFlags = reaction.Fields.Count > 0 && reaction.Fields[0].Type.Kind == TlKind.Flags;
-            if (hasFlags)
-            {
-                CodeText.Line(sb, "                int flags = reader.ReadInt32();");
-                EmitLocals(sb, reaction, indent: 4);
-            }
+            if (!first)
+                CodeText.Blank(sb);
+            first = false;
+            string element = ApiModel.ElementType(model, vector.Element);
+            string array = element + "[]";
+            CodeText.Line(sb, $"    internal static {array} ReadV{vector.Key}(ref TlReader reader, int depth)");
+            CodeText.Line(sb, "    {");
+            CodeText.Line(sb, $"        if (reader.ReadUInt32() != 0x{vectorId:X8}u)");
+            CodeText.Line(sb, $"            throw new InvalidDataException(\"TL body does not contain a vector of {vector.Element}.\");");
+            CodeText.Line(sb, $"        int count = reader.ReadCount({ElementMinSize(model, vector.Element)});");
+            if (element.EndsWith("[]", StringComparison.Ordinal))
+                CodeText.Line(sb, $"        var items = new {element[..^2]}[count][];");
             else
-            {
-                EmitLocals(sb, reaction, indent: 4);
-            }
-            EmitInitializer(sb, reaction, className, indent: 4);
-            CodeText.Line(sb, "            }");
-        }
-        CodeText.Line(sb, "            default:");
-        CodeText.Line(sb, "                throw new InvalidDataException(\"Unknown Reaction constructor 0x\" + id.ToString(\"X8\") + \".\");");
-        CodeText.Line(sb, "        }");
-        CodeText.Line(sb, "    }");
-        CodeText.Blank(sb);
-    }
-
-    private static void EmitBoolReader(StringBuilder sb)
-    {
-        CodeText.Line(sb, "    private static bool ReadBool(ref TlReader reader)");
-        CodeText.Line(sb, "    {");
-        CodeText.Line(sb, "        uint id = reader.ReadUInt32();");
-        CodeText.Line(sb, "        return id switch");
-        CodeText.Line(sb, "        {");
-        CodeText.Line(sb, "            BoolTrueId => true,");
-        CodeText.Line(sb, "            BoolFalseId => false,");
-        CodeText.Line(sb, "            _ => throw new InvalidDataException(\"Unknown Bool constructor 0x\" + id.ToString(\"X8\") + \".\"),");
-        CodeText.Line(sb, "        };");
-        CodeText.Line(sb, "    }");
-    }
-
-    private static void EmitLocals(StringBuilder sb, TlConstructor constructor, int indent)
-    {
-        foreach (var field in constructor.Fields)
-        {
-            if (field.Type.Kind == TlKind.Flags)
-                continue;
-            string property = CodeText.Pascal(field.Name);
-            string local = "field" + property;
-            if (field.Type.Kind == TlKind.True)
-            {
-                int bit = field.FlagBit
-                    ?? throw new SchemaException($"{constructor.Name}.{field.Name}: unconditional true has no wire form.");
-                CodeText.Line(sb, $"{CodeText.Indent(indent)}bool {local} = (flags & (1u << {bit})) != 0;");
-                continue;
-            }
-            string type = PropertyType(field.Type, field.FlagBit is not null);
-            string expression = ReadExpression(field.Type, $"{constructor.Name}.{field.Name}");
-            if (field.FlagBit is int flagBit)
-                CodeText.Line(sb, $"{CodeText.Indent(indent)}{type} {local} = (flags & (1u << {flagBit})) != 0 ? {expression} : null;");
-            else
-                CodeText.Line(sb, $"{CodeText.Indent(indent)}{type} {local} = {expression};");
-        }
-    }
-
-    private static void EmitInitializer(StringBuilder sb, TlConstructor constructor, string typeName, int indent)
-    {
-        CodeText.Line(sb, $"{CodeText.Indent(indent)}return new {typeName}");
-        CodeText.Line(sb, $"{CodeText.Indent(indent)}{{");
-        foreach (var field in constructor.Fields)
-        {
-            if (field.Type.Kind == TlKind.Flags)
-                continue;
-            string property = CodeText.Pascal(field.Name);
-            CodeText.Line(sb, $"{CodeText.Indent(indent + 1)}{property} = field{property},");
-        }
-        CodeText.Line(sb, $"{CodeText.Indent(indent)}}};");
-    }
-
-    private static void EmitConfigClass(StringBuilder sb, TlConstructor config)
-    {
-        CodeText.Line(sb, "/// <summary>config#cc1a241e: the full server configuration.</summary>");
-        CodeText.Line(sb, "public sealed class Config");
-        CodeText.Line(sb, "{");
-        EmitProperties(sb, config);
-        CodeText.Line(sb, "}");
-    }
-
-    private static void EmitDcOptionClass(StringBuilder sb, TlConstructor dcOption)
-    {
-        CodeText.Line(sb, "/// <summary>dcOption#18b7a10d: one data-center endpoint.</summary>");
-        CodeText.Line(sb, "public sealed class DcOption");
-        CodeText.Line(sb, "{");
-        EmitProperties(sb, dcOption);
-        CodeText.Line(sb, "}");
-    }
-
-    private static void EmitReactionClasses(StringBuilder sb, IReadOnlyList<TlConstructor> reactions)
-    {
-        CodeText.Line(sb, "/// <summary>Closed family of reaction constructors returned by the pinned layer.</summary>");
-        CodeText.Line(sb, "public closed class Reaction");
-        CodeText.Line(sb, "{");
-        CodeText.Line(sb, "}");
-        foreach (var reaction in reactions)
-        {
-            string className = CodeText.Pascal(reaction.Name);
+                CodeText.Line(sb, $"        var items = new {element}[count];");
+            CodeText.Line(sb, "        for (int index = 0; index < count; ++index)");
+            CodeText.Line(sb, $"            items[index] = {VectorElementRead(model, vector.Element)};");
+            CodeText.Line(sb, "        return items;");
+            CodeText.Line(sb, "    }");
             CodeText.Blank(sb);
-            CodeText.Line(sb, $"/// <summary>{reaction.Name}#{reaction.Id.ToString("x8", CultureInfo.InvariantCulture)}.</summary>");
-            CodeText.Line(sb, $"public sealed class {className} : Reaction");
-            CodeText.Line(sb, "{");
-            EmitProperties(sb, reaction);
-            CodeText.Line(sb, "}");
+            CodeText.Line(sb, $"    internal static int SizeV{vector.Key}({array} items)");
+            CodeText.Line(sb, "    {");
+            CodeText.Line(sb, "        int size = 8;");
+            CodeText.Line(sb, "        for (int index = 0; index < items.Length; ++index)");
+            CodeText.Line(sb, $"            size = checked(size + {VectorElementSize(model, vector.Element)});");
+            CodeText.Line(sb, "        return size;");
+            CodeText.Line(sb, "    }");
+            CodeText.Blank(sb);
+            CodeText.Line(sb, $"    internal static void WriteV{vector.Key}(ref TlWriter writer, {array} items)");
+            CodeText.Line(sb, "    {");
+            CodeText.Line(sb, $"        writer.WriteUInt32(0x{vectorId:X8}u);");
+            CodeText.Line(sb, "        writer.WriteInt32(items.Length);");
+            CodeText.Line(sb, "        for (int index = 0; index < items.Length; ++index)");
+            CodeText.Line(sb, $"            {VectorElementWrite(vector.Element)}");
+            CodeText.Line(sb, "    }");
         }
+        CodeText.Line(sb, "}");
     }
 
-    private static void EmitProperties(StringBuilder sb, TlConstructor constructor)
-    {
-        foreach (var field in constructor.Fields)
-        {
-            if (field.Type.Kind == TlKind.Flags)
-                continue;
-            string property = CodeText.Pascal(field.Name);
-            string type = PropertyType(field.Type, field.FlagBit is not null);
-            string initializer = PropertyInitializer(field.Type, field.FlagBit is not null, $"{constructor.Name}.{field.Name}");
-            CodeText.Line(sb, $"    public {type} {property} {{ get; init; }}{initializer}");
-        }
-    }
-
-    private static string PropertyType(TlType type, bool optional) => type.Kind switch
-    {
-        TlKind.Int => optional ? "int?" : "int",
-        TlKind.Long => optional ? "long?" : "long",
-        TlKind.Double => optional ? "double?" : "double",
-        TlKind.String => optional ? "string?" : "string",
-        TlKind.Bytes => optional ? "byte[]?" : "byte[]",
-        TlKind.Bool => optional ? "bool?" : "bool",
-        TlKind.True => "bool",
-        TlKind.Vector => PropertyType(type.Element!, false) + "[]" + (optional ? "?" : ""),
-        TlKind.Named => type.Name + (optional ? "?" : ""),
-        _ => throw new SchemaException($"Cannot expose TL type {type} as a property."),
-    };
-
-    private static string PropertyInitializer(TlType type, bool optional, string context)
-    {
-        if (optional)
-            return string.Empty;
-        return type.Kind switch
-        {
-            TlKind.String => " = \"\";",
-            TlKind.Bytes or TlKind.Vector => " = [];",
-            TlKind.Named => throw new SchemaException($"{context}: a required named type needs an explicit default."),
-            _ => string.Empty,
-        };
-    }
-
-    private static string ReadExpression(TlType type, string context) => type.Kind switch
+    private static string VectorElementRead(ApiModel model, TlType element) => element.Kind switch
     {
         TlKind.Int => "reader.ReadInt32()",
         TlKind.Long => "reader.ReadInt64()",
         TlKind.String => "reader.ReadString()",
         TlKind.Bytes => "reader.ReadBytes()",
-        TlKind.Bool => "ReadBool(ref reader)",
-        TlKind.Vector => type.Element is { Kind: TlKind.Named, Name: "DcOption" }
-            ? "ReadDcOptionVector(ref reader)"
-            : throw new SchemaException($"{context}: only Vector<DcOption> is supported."),
-        TlKind.Named when type.Name == "DcOption" => "ReadDcOption(ref reader)",
-        TlKind.Named when type.Name == "Reaction" => "ReadReaction(ref reader)",
-        _ => throw new SchemaException($"{context}: cannot read TL type {type}."),
+        TlKind.Named => $"{Global(model.RequireRoot(element.Name).ClassName)}.ReadValue(ref reader, depth)",
+        _ => throw new SchemaException($"Unsupported vector element {element}."),
     };
 
-    private static void RequireFlagsField(TlConstructor constructor)
+    private static string VectorElementSize(ApiModel model, TlType element) => element.Kind switch
     {
-        if (constructor.Fields.Count == 0 || constructor.Fields[0].Name != "flags"
-            || constructor.Fields[0].Type.Kind != TlKind.Flags || constructor.Fields[0].FlagWord != 0)
-            throw new SchemaException($"{constructor.Name}: first field must be flags:#.");
-        for (int index = 1; index < constructor.Fields.Count; ++index)
-            if (constructor.Fields[index].Type.Kind == TlKind.Flags)
-                throw new SchemaException($"{constructor.Name}: duplicate flags field.");
+        TlKind.Int => "4",
+        TlKind.Long => "8",
+        TlKind.String => "TlWriter.SizeOfString(items[index])",
+        TlKind.Bytes => "TlWriter.SizeOfBytes(items[index].Length)",
+        TlKind.Named => "items[index].EncodedSize()",
+        _ => throw new SchemaException($"Unsupported vector element {element}."),
+    };
+
+    private static string VectorElementWrite(TlType element) => element.Kind switch
+    {
+        TlKind.Int => "writer.WriteInt32(items[index]);",
+        TlKind.Long => "writer.WriteInt64(items[index]);",
+        TlKind.String => "writer.WriteString(items[index]);",
+        TlKind.Bytes => "writer.WriteBytes(items[index]);",
+        TlKind.Named => "items[index].Encode(ref writer);",
+        _ => throw new SchemaException($"Unsupported vector element {element}."),
+    };
+
+    private static int ElementMinSize(ApiModel model, TlType element) => element.Kind switch
+    {
+        TlKind.Int => 4,
+        TlKind.Long => 8,
+        TlKind.String => 4,
+        TlKind.Bytes => 4,
+        TlKind.Named => model.RequireRoot(element.Name).MinSize,
+        _ => throw new SchemaException($"Unsupported vector element {element}."),
+    };
+
+    private static void EmitMethod(StringBuilder sb, ApiModel model, ApiMethodInfo method)
+    {
+        var function = method.Function;
+        string result = ResultType(model, method.ResultType);
+        ApiModel.ValidateProperties(method.ClassName, function, method: true);
+        CodeText.Line(sb, $"/// <summary>{function.Name}#{function.Id.ToString("x8", CultureInfo.InvariantCulture)}.</summary>");
+        CodeText.Line(sb, $"public sealed class {method.ClassName} : IStaticApiMethod<{result}>");
+        CodeText.Line(sb, "{");
+        CodeText.Line(sb, $"    public string Name => \"{function.Name}\";");
+        CodeText.Line(sb, $"    public uint ConstructorId => 0x{function.Id:X8}u;");
+        CodeText.Blank(sb);
+        EmitProperties(sb, model, function, method.ClassName, method: true);
+        CodeText.Blank(sb);
+        CodeText.Line(sb, "    public int Size()");
+        CodeText.Line(sb, "    {");
+        EmitSizeBody(sb, model, function, method.ClassName, 2, method: true);
+        CodeText.Line(sb, "    }");
+        CodeText.Blank(sb);
+        CodeText.Line(sb, "    public void Write(ref TlWriter writer)");
+        CodeText.Line(sb, "    {");
+        EmitWriteBody(sb, model, function, method.ClassName, 2, writeConstructorId: true, method: true);
+        CodeText.Line(sb, "    }");
+        CodeText.Blank(sb);
+        CodeText.Line(sb, $"    public {result} Decode(ReadOnlySpan<byte> body) => ReadResult(body);");
+        CodeText.Blank(sb);
+        CodeText.Line(sb, $"    public static {result} ReadResult(ReadOnlySpan<byte> body)");
+        CodeText.Line(sb, "    {");
+        EmitResultRead(sb, model, method.ResultType, 2);
+        CodeText.Line(sb, "    }");
+        CodeText.Line(sb, "}");
     }
 
-    private static void ValidateFields(TlConstructor constructor, HashSet<string> allowedNamed, TlSchema api)
+    private static string ResultType(ApiModel model, TlType type) => type.Kind switch
     {
-        bool hasFlags = false;
-        bool hasConditional = false;
-        for (int index = 0; index < constructor.Fields.Count; ++index)
-        {
-            var field = constructor.Fields[index];
-            if (field.Type.Kind == TlKind.Flags)
-            {
-                if (index != 0 || field.Name != "flags" || field.FlagWord != 0)
-                    throw new SchemaException($"{constructor.Name}: only a leading flags:# field is supported.");
-                hasFlags = true;
-                continue;
-            }
-            if (field.FlagWord != 0)
-                throw new SchemaException($"{constructor.Name}.{field.Name}: flags2 is not supported by the focused generator.");
-            if (field.FlagBit is not null)
-                hasConditional = true;
-            if (field.Type.Kind == TlKind.True)
-            {
-                if (field.FlagBit is null)
-                    throw new SchemaException($"{constructor.Name}.{field.Name}: unconditional true has no wire form.");
-                continue;
-            }
-            EnsureSupported(field.Type, allowedNamed, $"{constructor.Name}.{field.Name}", api);
-        }
-        if (hasConditional && !hasFlags)
-            throw new SchemaException($"{constructor.Name}: conditional fields require a leading flags field.");
-    }
+        TlKind.Int => "int",
+        TlKind.Long => "long",
+        TlKind.Double => "double",
+        TlKind.String => "string",
+        TlKind.Bytes => "byte[]",
+        TlKind.Bool => "bool",
+        TlKind.Vector => ApiModel.ElementType(model, type.Element!) + "[]",
+        TlKind.Named => model.RequireRoot(type.Name).ClassName,
+        _ => throw new SchemaException($"Unsupported result type {type}."),
+    };
 
-    private static void EnsureSupported(TlType type, HashSet<string> allowedNamed, string context, TlSchema api)
+    private static void EmitResultRead(StringBuilder sb, ApiModel model, TlType type, int indent)
     {
+        string ind = CodeText.Indent(indent);
         switch (type.Kind)
         {
-            case TlKind.Int:
-            case TlKind.Long:
-            case TlKind.String:
-            case TlKind.Bytes:
-            case TlKind.Bool:
+            case TlKind.Named:
+                CodeText.Line(sb, $"{ind}return {Global(model.RequireRoot(type.Name).ClassName)}.Read(body);");
                 return;
             case TlKind.Vector:
-                EnsureSupported(type.Element!, allowedNamed, context, api);
-                return;
-            case TlKind.Named:
-                if (!allowedNamed.Contains(type.Name))
-                    throw new SchemaException($"{context}: named type '{type.Name}' is outside the focused generated set.");
-                if (api.WithResult(type.Name).Count == 0)
-                    throw new SchemaException($"{context}: no constructor produces '{type.Name}'.");
-                return;
-            default:
-                throw new SchemaException($"{context}: TL type {type} is not supported by the focused generator.");
-        }
-    }
-
-    private static int MinSize(TlType type, TlSchema api)
-    {
-        switch (type.Kind)
-        {
+                CodeText.Line(sb, $"{ind}var reader = new TlReader(body);");
+                CodeText.Line(sb, $"{ind}{ResultType(model, type)} value = ApiVectors.ReadV{ApiModel.VectorKey(type.Element!)}(ref reader, 1);");
+                break;
             case TlKind.Int:
-            case TlKind.Bool:
-            case TlKind.Flags:
-                return 4;
+                CodeText.Line(sb, $"{ind}var reader = new TlReader(body);");
+                CodeText.Line(sb, $"{ind}int value = reader.ReadInt32();");
+                break;
             case TlKind.Long:
+                CodeText.Line(sb, $"{ind}var reader = new TlReader(body);");
+                CodeText.Line(sb, $"{ind}long value = reader.ReadInt64();");
+                break;
             case TlKind.Double:
-                return 8;
+                CodeText.Line(sb, $"{ind}var reader = new TlReader(body);");
+                CodeText.Line(sb, $"{ind}double value = BitConverter.Int64BitsToDouble(reader.ReadInt64());");
+                break;
             case TlKind.String:
+                CodeText.Line(sb, $"{ind}var reader = new TlReader(body);");
+                CodeText.Line(sb, $"{ind}string value = reader.ReadString();");
+                break;
             case TlKind.Bytes:
-            case TlKind.Vector:
-                return 4;
-            case TlKind.True:
-                return 0;
-            case TlKind.Named:
-                var constructors = api.WithResult(type.Name);
-                if (constructors.Count == 0)
-                    throw new SchemaException($"Cannot size named type '{type.Name}'.");
-                int minimum = int.MaxValue;
-                foreach (var constructor in constructors)
-                    minimum = Math.Min(minimum, 4 + BodyMinSize(constructor, api));
-                return minimum;
+                CodeText.Line(sb, $"{ind}var reader = new TlReader(body);");
+                CodeText.Line(sb, $"{ind}byte[] value = reader.ReadBytes();");
+                break;
+            case TlKind.Bool:
+                CodeText.Line(sb, $"{ind}var reader = new TlReader(body);");
+                CodeText.Line(sb, $"{ind}bool value = ApiWire.ReadBoolValue(ref reader);");
+                break;
             default:
-                throw new SchemaException($"Cannot size TL type {type}.");
+                throw new SchemaException($"Unsupported result type {type}.");
+        }
+        CodeText.Line(sb, $"{ind}reader.RequireEnd();");
+        CodeText.Line(sb, $"{ind}return value;");
+    }
+
+    private static void EmitRoot(StringBuilder sb, ApiModel model, ApiRoot root)
+    {
+        if (!root.IsPolymorphic)
+        {
+            EmitSingleRoot(sb, model, root);
+            return;
+        }
+
+        CodeText.Line(sb, $"/// <summary>Closed family of {root.Name} constructors.</summary>");
+        CodeText.Line(sb, $"public closed class {root.ClassName}");
+        CodeText.Line(sb, "{");
+        CodeText.Line(sb, "    public abstract int EncodedSize();");
+        CodeText.Blank(sb);
+        CodeText.Line(sb, "    public abstract void Encode(ref TlWriter writer);");
+        CodeText.Blank(sb);
+        EmitPublicRead(sb, root.ClassName);
+        CodeText.Blank(sb);
+        CodeText.Line(sb, $"    internal static {root.ClassName} ReadValue(ref TlReader reader, int depth)");
+        CodeText.Line(sb, "    {");
+        CodeText.Line(sb, "        if (depth > ApiWire.MaxDepth)");
+        CodeText.Line(sb, "            throw new InvalidDataException(\"TL nesting exceeds the supported depth.\");");
+        CodeText.Line(sb, "        uint id = reader.ReadUInt32();");
+        CodeText.Line(sb, "        switch (id)");
+        CodeText.Line(sb, "        {");
+        foreach (var constructor in root.Constructors)
+        {
+            string derived = CodeText.TypeName(constructor.Name);
+            CodeText.Line(sb, $"            case 0x{constructor.Id:X8}u: return {derived}.ReadBody(ref reader, depth);");
+        }
+        CodeText.Line(sb, "            default:");
+        CodeText.Line(sb, $"                throw new InvalidDataException(\"Unknown {root.Name} constructor 0x\" + id.ToString(\"X8\") + \".\");");
+        CodeText.Line(sb, "        }");
+        CodeText.Line(sb, "    }");
+        CodeText.Line(sb, "}");
+        foreach (var constructor in root.Constructors)
+        {
+            CodeText.Blank(sb);
+            EmitDerivedRoot(sb, model, root, constructor);
         }
     }
 
-    private static int BodyMinSize(TlConstructor constructor, TlSchema api)
+    private static void EmitSingleRoot(StringBuilder sb, ApiModel model, ApiRoot root)
     {
-        int size = 0;
+        var constructor = root.Constructors[0];
+        ApiModel.ValidateProperties(root.ClassName, constructor, method: false);
+        CodeText.Line(sb, $"/// <summary>{constructor.Name}#{constructor.Id.ToString("x8", CultureInfo.InvariantCulture)}.</summary>");
+        CodeText.Line(sb, $"public sealed class {root.ClassName}");
+        CodeText.Line(sb, "{");
+        EmitProperties(sb, model, constructor, root.ClassName, method: false);
+        CodeText.Blank(sb);
+        CodeText.Line(sb, "    public int EncodedSize()");
+        CodeText.Line(sb, "    {");
+        EmitSizeBody(sb, model, constructor, root.ClassName, 2, method: false);
+        CodeText.Line(sb, "    }");
+        CodeText.Blank(sb);
+        CodeText.Line(sb, "    public void Encode(ref TlWriter writer)");
+        CodeText.Line(sb, "    {");
+        EmitWriteBody(sb, model, constructor, root.ClassName, 2, writeConstructorId: true, method: false);
+        CodeText.Line(sb, "    }");
+        CodeText.Blank(sb);
+        EmitPublicRead(sb, root.ClassName);
+        CodeText.Blank(sb);
+        CodeText.Line(sb, $"    internal static {root.ClassName} ReadValue(ref TlReader reader, int depth)");
+        CodeText.Line(sb, "    {");
+        CodeText.Line(sb, "        if (depth > ApiWire.MaxDepth)");
+        CodeText.Line(sb, "            throw new InvalidDataException(\"TL nesting exceeds the supported depth.\");");
+        CodeText.Line(sb, $"        if (reader.ReadUInt32() != 0x{constructor.Id:X8}u)");
+        CodeText.Line(sb, $"            throw new InvalidDataException(\"TL body does not contain a {constructor.Name} constructor.\");");
+        EmitReadLocals(sb, model, constructor, root.ClassName, 2);
+        EmitInitializer(sb, constructor, root.ClassName, 2);
+        CodeText.Line(sb, "    }");
+        CodeText.Line(sb, "}");
+    }
+
+    private static void EmitDerivedRoot(StringBuilder sb, ApiModel model, ApiRoot root, TlConstructor constructor)
+    {
+        string derived = CodeText.TypeName(constructor.Name);
+        ApiModel.ValidateProperties(derived, constructor, method: false);
+        CodeText.Line(sb, $"/// <summary>{constructor.Name}#{constructor.Id.ToString("x8", CultureInfo.InvariantCulture)}.</summary>");
+        CodeText.Line(sb, $"public sealed class {derived} : {root.ClassName}");
+        CodeText.Line(sb, "{");
+        EmitProperties(sb, model, constructor, derived, method: false);
+        CodeText.Blank(sb);
+        CodeText.Line(sb, "    public override int EncodedSize()");
+        CodeText.Line(sb, "    {");
+        EmitSizeBody(sb, model, constructor, derived, 2, method: false);
+        CodeText.Line(sb, "    }");
+        CodeText.Blank(sb);
+        CodeText.Line(sb, "    public override void Encode(ref TlWriter writer)");
+        CodeText.Line(sb, "    {");
+        EmitWriteBody(sb, model, constructor, derived, 2, writeConstructorId: true, method: false);
+        CodeText.Line(sb, "    }");
+        CodeText.Blank(sb);
+        CodeText.Line(sb, $"    internal static {derived} ReadBody(ref TlReader reader, int depth)");
+        CodeText.Line(sb, "    {");
+        EmitReadLocals(sb, model, constructor, derived, 2);
+        EmitInitializer(sb, constructor, derived, 2);
+        CodeText.Line(sb, "    }");
+        CodeText.Line(sb, "}");
+    }
+
+    private static void EmitPublicRead(StringBuilder sb, string className)
+    {
+        CodeText.Line(sb, $"    public static {className} Read(ReadOnlySpan<byte> body)");
+        CodeText.Line(sb, "    {");
+        CodeText.Line(sb, "        var reader = new TlReader(body);");
+        CodeText.Line(sb, $"        {className} value = ReadValue(ref reader, 1);");
+        CodeText.Line(sb, "        reader.RequireEnd();");
+        CodeText.Line(sb, "        return value;");
+        CodeText.Line(sb, "    }");
+    }
+
+    private static void EmitProperties(StringBuilder sb, ApiModel model, TlConstructor constructor, string className,
+        bool method)
+    {
         foreach (var field in constructor.Fields)
         {
             if (field.Type.Kind == TlKind.Flags)
-                size += 4;
-            else if (field.FlagBit is null)
-                size += MinSize(field.Type, api);
+                continue;
+            string property = ApiModel.PropertyName(className, constructor, field, method);
+            string type = ApiModel.PropertyType(model, field.Type, field.FlagBit is not null);
+            CodeText.Line(sb, $"    public {type} {property} {{ get; init; }}{PropertyInitializer(field)}");
         }
-        return size;
     }
 
-    private static void RequireResult(TlConstructor constructor, string expected)
+    private static string PropertyInitializer(TlField field)
     {
-        if (!string.Equals(constructor.Result, expected, StringComparison.Ordinal))
-            throw new SchemaException(
-                $"{constructor.Name}: expected result {expected}, found {constructor.Result}.");
+        if (field.FlagBit is not null)
+            return string.Empty;
+        return field.Type.Kind switch
+        {
+            TlKind.String => " = \"\";",
+            TlKind.Bytes => " = [];",
+            TlKind.Vector => " = [];",
+            TlKind.Named when ApiModel.IsInt256(field.Type) => " = [];",
+            TlKind.Named => " = null!;",
+            _ => string.Empty,
+        };
     }
 
-    private static TlField RequireField(TlConstructor constructor, string name, TlKind kind,
-        int? flagBit = null, string? namedType = null)
+    private static void EmitReadLocals(StringBuilder sb, ApiModel model, TlConstructor constructor, string className, int indent)
     {
-        var field = constructor.Find(name)
-            ?? throw new SchemaException($"{constructor.Name}: missing field '{name}'.");
-        if (field.Type.Kind != kind || field.FlagBit != flagBit
-            || (namedType is not null && !string.Equals(field.Type.Name, namedType, StringComparison.Ordinal)))
-            throw new SchemaException(
-                $"{constructor.Name}.{name}: expected {kind}{(namedType is null ? "" : " " + namedType)}"
-                + $"{(flagBit is null ? "" : " flags." + flagBit)}, found {field.Type} flags.{field.FlagBit}.");
-        return field;
+        string ind = CodeText.Indent(indent);
+        foreach (var field in constructor.Fields)
+        {
+            if (field.Type.Kind == TlKind.Flags)
+            {
+                CodeText.Line(sb, $"{ind}int {FlagsVariable(field)} = reader.ReadInt32();");
+                continue;
+            }
+            string property = ApiModel.PropertyName(className, constructor, field, method: false);
+            string local = "field" + property;
+            string type = ApiModel.PropertyType(model, field.Type, field.FlagBit is not null);
+            if (field.Type.Kind == TlKind.True)
+            {
+                int bit = field.FlagBit
+                    ?? throw new SchemaException($"{constructor.Name}.{field.Name}: unconditional true has no wire form.");
+                CodeText.Line(sb, $"{ind}bool {local} = ({FlagsVariable(field)} & (1u << {bit})) != 0;");
+            }
+            else if (field.FlagBit is int flagBit)
+            {
+                CodeText.Line(sb, $"{ind}{type} {local} = ({FlagsVariable(field)} & (1u << {flagBit})) != 0"
+                    + $" ? {ReadExpression(model, field.Type)} : null;");
+            }
+            else
+            {
+                CodeText.Line(sb, $"{ind}{type} {local} = {ReadExpression(model, field.Type)};");
+            }
+        }
     }
 
-    private static void RequireVectorField(TlConstructor constructor, string name, string elementName)
+    private static void EmitInitializer(StringBuilder sb, TlConstructor constructor, string className, int indent)
     {
-        var field = constructor.Find(name)
-            ?? throw new SchemaException($"{constructor.Name}: missing field '{name}'.");
-        if (field.FlagBit is not null || field.Type.Kind != TlKind.Vector
-            || field.Type.Element is not { Kind: TlKind.Named } element
-            || !string.Equals(element.Name, elementName, StringComparison.Ordinal))
-            throw new SchemaException($"{constructor.Name}.{name}: expected Vector<{elementName}>.");
+        string ind = CodeText.Indent(indent);
+        CodeText.Line(sb, $"{ind}return new {className}");
+        CodeText.Line(sb, $"{ind}{{");
+        foreach (var field in constructor.Fields)
+        {
+            if (field.Type.Kind == TlKind.Flags)
+                continue;
+            string property = ApiModel.PropertyName(className, constructor, field, method: false);
+            CodeText.Line(sb, $"{ind}    {property} = field{property},");
+        }
+        CodeText.Line(sb, $"{ind}}};");
+    }
+
+    private static string FlagsVariable(TlField field) => field.FlagWord == 0 ? "flags" : "flags2";
+
+    private static string Global(string typeName) => "global::GrapeTD.Api.Schema." + typeName;
+
+    private static string ReadExpression(ApiModel model, TlType type) => type.Kind switch
+    {
+        TlKind.Int => "reader.ReadInt32()",
+        TlKind.Long => "reader.ReadInt64()",
+        TlKind.Double => "BitConverter.Int64BitsToDouble(reader.ReadInt64())",
+        TlKind.String => "reader.ReadString()",
+        TlKind.Bytes => "reader.ReadBytes()",
+        TlKind.Bool => "ApiWire.ReadBoolValue(ref reader)",
+        TlKind.Vector => $"ApiVectors.ReadV{ApiModel.VectorKey(type.Element!)}(ref reader, depth + 1)",
+        TlKind.Named when ApiModel.IsInt256(type) => "reader.ReadRaw(32).ToArray()",
+        TlKind.Named => $"{Global(model.RequireRoot(type.Name).ClassName)}.ReadValue(ref reader, depth + 1)",
+        _ => throw new SchemaException($"Cannot read TL type {type}."),
+    };
+
+    private static void EmitSizeBody(StringBuilder sb, ApiModel model, TlConstructor constructor, string className, int indent, bool method)
+    {
+        string ind = CodeText.Indent(indent);
+        CodeText.Line(sb, $"{ind}int size = 4;");
+        foreach (var field in constructor.Fields)
+        {
+            if (field.Type.Kind == TlKind.Flags)
+            {
+                CodeText.Line(sb, $"{ind}size = checked(size + 4);");
+                continue;
+            }
+            if (field.Type.Kind == TlKind.True)
+                continue;
+            string property = ApiModel.PropertyName(className, constructor, field, method: method);
+            if (field.FlagBit is null)
+            {
+                EmitSizeAdd(sb, model, field.Type, property, ind);
+                continue;
+            }
+            string presence = ApiModel.IsNullableValueType(field.Type)
+                ? $"{property}.HasValue"
+                : $"{property} is not null";
+            CodeText.Line(sb, $"{ind}if ({presence})");
+            CodeText.Line(sb, $"{ind}{{");
+            EmitSizeAdd(sb, model, field.Type, property, ind + "    ");
+            CodeText.Line(sb, $"{ind}}}");
+        }
+        CodeText.Line(sb, $"{ind}return size;");
+    }
+
+    private static void EmitSizeAdd(StringBuilder sb, ApiModel model, TlType type, string property, string ind)
+    {
+        if (ApiModel.IsInt256(type))
+        {
+            CodeText.Line(sb, $"{ind}if ({property}.Length != 32)");
+            CodeText.Line(sb, $"{ind}    throw new InvalidOperationException(\"int256 must be exactly 32 bytes.\");");
+            CodeText.Line(sb, $"{ind}size = checked(size + 32);");
+            return;
+        }
+        string expression = type.Kind switch
+        {
+            TlKind.Int => "4",
+            TlKind.Long => "8",
+            TlKind.Double => "8",
+            TlKind.Bool => "4",
+            TlKind.String => $"TlWriter.SizeOfString({property})",
+            TlKind.Bytes => $"TlWriter.SizeOfBytes({property}.Length)",
+            TlKind.Vector => $"ApiVectors.SizeV{ApiModel.VectorKey(type.Element!)}({property})",
+            TlKind.Named => $"{property}.EncodedSize()",
+            _ => throw new SchemaException($"Cannot size TL type {type}."),
+        };
+        CodeText.Line(sb, $"{ind}size = checked(size + {expression});");
+    }
+
+    private static void EmitWriteBody(StringBuilder sb, ApiModel model, TlConstructor constructor, string className, int indent,
+        bool writeConstructorId, bool method)
+    {
+        string ind = CodeText.Indent(indent);
+        foreach (var field in constructor.Fields)
+        {
+            if (field.Type.Kind == TlKind.Flags)
+                CodeText.Line(sb, $"{ind}int {FlagsVariable(field)} = 0;");
+        }
+        foreach (var field in constructor.Fields)
+        {
+            if (field.FlagBit is not int bit || field.Type.Kind == TlKind.True)
+                continue;
+            string property = ApiModel.PropertyName(className, constructor, field, method: method);
+            string presence = ApiModel.IsNullableValueType(field.Type)
+                ? $"{property}.HasValue"
+                : $"{property} is not null";
+            CodeText.Line(sb, $"{ind}if ({presence}) {FlagsVariable(field)} |= 1 << {bit};");
+        }
+        foreach (var field in constructor.Fields)
+        {
+            if (field.Type.Kind == TlKind.True && field.FlagBit is int trueBit)
+            {
+                string property = ApiModel.PropertyName(className, constructor, field, method: method);
+                CodeText.Line(sb, $"{ind}if ({property}) {FlagsVariable(field)} |= 1 << {trueBit};");
+            }
+        }
+        if (writeConstructorId)
+            CodeText.Line(sb, $"{ind}writer.WriteUInt32(0x{constructor.Id:X8}u);");
+        foreach (var field in constructor.Fields)
+        {
+            if (field.Type.Kind == TlKind.Flags)
+            {
+                CodeText.Line(sb, $"{ind}writer.WriteInt32({FlagsVariable(field)});");
+                continue;
+            }
+            if (field.Type.Kind == TlKind.True)
+                continue;
+            string property = ApiModel.PropertyName(className, constructor, field, method: method);
+            if (field.FlagBit is null)
+            {
+                EmitWriteStatement(sb, field.Type, property, ind);
+                continue;
+            }
+            string presence = ApiModel.IsNullableValueType(field.Type)
+                ? $"{property}.HasValue"
+                : $"{property} is not null";
+            CodeText.Line(sb, $"{ind}if ({presence})");
+            CodeText.Line(sb, $"{ind}{{");
+            EmitWriteStatement(sb, field.Type, ApiModel.IsNullableValueType(field.Type) ? property + ".Value" : property,
+                ind + "    ");
+            CodeText.Line(sb, $"{ind}}}");
+        }
+    }
+
+    private static void EmitWriteStatement(StringBuilder sb, TlType type, string accessor, string ind)
+    {
+        if (ApiModel.IsInt256(type))
+        {
+            CodeText.Line(sb, $"{ind}if ({accessor}.Length != 32)");
+            CodeText.Line(sb, $"{ind}    throw new InvalidOperationException(\"int256 must be exactly 32 bytes.\");");
+            CodeText.Line(sb, $"{ind}writer.WriteRaw({accessor});");
+            return;
+        }
+        string statement = type.Kind switch
+        {
+            TlKind.Int => $"writer.WriteInt32({accessor});",
+            TlKind.Long => $"writer.WriteInt64({accessor});",
+            TlKind.Double => $"writer.WriteInt64(BitConverter.DoubleToInt64Bits({accessor}));",
+            TlKind.String => $"writer.WriteString({accessor});",
+            TlKind.Bytes => $"writer.WriteBytes({accessor});",
+            TlKind.Bool => $"ApiWire.WriteBool(ref writer, {accessor});",
+            TlKind.Vector => $"ApiVectors.WriteV{ApiModel.VectorKey(type.Element!)}(ref writer, {accessor});",
+            TlKind.Named => $"{accessor}.Encode(ref writer);",
+            _ => throw new SchemaException($"Cannot write TL type {type}."),
+        };
+        CodeText.Line(sb, $"{ind}{statement}");
     }
 }

@@ -1,0 +1,42 @@
+{
+  "layer": 234,
+  "upstream": {
+    "repository": "https://github.com/telegramdesktop/tdesktop",
+    "tag": "v7.4.7",
+    "commit": "85d55638476185e9af32aac888371ef9da06cfb9",
+    "tagDate": "2026-11-26T18:23:25Z",
+    "license": "GPL-3.0-only (upstream Telegram Desktop)",
+    "licenseFile": "schemas/LICENSE-tdesktop.txt",
+    "rootProjectLicense": "MIT (repository LICENSE); it does not apply to the upstream schema files",
+    "note": "api.tl and mtproto.tl are verbatim, unmodified protocol declarations copied for offline deterministic generation. The upstream GPL-3.0 license text is vendored next to them; see schemas/NOTICE.",
+    "fetchedDate": "2026-11-29"
+  },
+  "layerEvidence": {
+    "commit": "cfcbbde709c87f4043b2cd12c4a758b592bb801e",
+    "commitDate": "2026-11-22T19:45:28Z",
+    "message": "Update API scheme to layer 234.",
+    "apiBlobSha1": "b9c404bb5d20379226a79b10d2c6900a2d074e9a",
+    "note": "Tag v7.4.7 ships exactly the api.tl blob introduced by the layer 234 update, so invokeWithLayer must send 234."
+  },
+  "schemas": [
+    {
+      "name": "api",
+      "path": "schemas/api.tl",
+      "upstreamPath": "Telegram/SourceFiles/mtproto/scheme/api.tl",
+      "size": 303415,
+      "sha256": "4f9282f98a5c4044abcbec290143e62ba744a0dcb48b2f5d2f37f7af15b7d454",
+      "gitBlobSha1": "b9c404bb5d20379226a79b10d2c6900a2d074e9a"
+    },
+    {
+      "name": "mtproto",
+      "path": "schemas/mtproto.tl",
+      "upstreamPath": "Telegram/SourceFiles/mtproto/scheme/mtproto.tl",
+      "size": 5663,
+      "sha256": "40c10255afb6cfcbcfc190a457a53b66ec9e410f6418cd97cc4c276709a739a9",
+      "gitBlobSha1": "76225965bfc794388db241f3f760db8ab79e84f8"
+    }
+  ],
+  "manualConstructors": {
+    "note": "mtproto.tl marks rpc_result, message, msg_container, msg_copy and gzip_packed as \"parsed manually\"; their IDs and layouts are read from the pinned file text and emitted as static code."
+  }
+}

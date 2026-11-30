@@ -1,0 +1,10 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <PublishAot>true</PublishAot>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../GrapeTD.Api.Schema/GrapeTD.Api.Schema.csproj" />
+    <ProjectReference Include="../GrapeTD.MtProto/GrapeTD.MtProto.csproj" />
+  </ItemGroup>
+</Project>

@@ -1,0 +1,6 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <ItemGroup>
+    <ProjectReference Include="../GrapeTD.Tl/GrapeTD.Tl.csproj" />
+    <InternalsVisibleTo Include="GrapeTD.Vectors" />
+  </ItemGroup>
+</Project>

@@ -1,0 +1,13 @@
+Upstream schema data
+====================
+
+schemas/api.tl and schemas/mtproto.tl are verbatim, unmodified files from
+Telegram Desktop, tag v7.4.7 (commit 85d55638476185e9af32aac888371ef9da06cfb9),
+path Telegram/SourceFiles/mtproto/scheme/.
+
+They are licensed under GPL-3.0-only by the Telegram Desktop project, not under
+the repository's root MIT license. The upstream license text is reproduced
+verbatim in schemas/LICENSE-tdesktop.txt.
+
+Do not edit these files. Update them only together with schemas/manifest.json,
+the SHA-256 and git-blob hashes, and the layer evidence recorded there.

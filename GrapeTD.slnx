@@ -1,0 +1,26 @@
+<Solution>
+  <Folder Name="/samples/">
+    <Project Path="samples/GrapeTD.AccountSmoke/GrapeTD.AccountSmoke.csproj" />
+    <Project Path="samples/GrapeTD.CallSmoke/GrapeTD.CallSmoke.csproj" />
+  </Folder>
+  <Folder Name="/src/">
+    <Project Path="src/GrapeTD.Api.Schema/GrapeTD.Api.Schema.csproj" />
+    <Project Path="src/GrapeTD.Bootstrap/GrapeTD.Bootstrap.csproj" />
+    <Project Path="src/GrapeTD.Calls.NTgCalls/GrapeTD.Calls.NTgCalls.csproj" />
+    <Project Path="src/GrapeTD.Client/GrapeTD.Client.csproj" />
+    <Project Path="src/GrapeTD.Crypto/GrapeTD.Crypto.csproj" />
+    <Project Path="src/GrapeTD.MtProto/GrapeTD.MtProto.csproj" />
+    <Project Path="src/GrapeTD.MtProto.Schema/GrapeTD.MtProto.Schema.csproj" />
+    <Project Path="src/GrapeTD.SecretChats/GrapeTD.SecretChats.csproj" />
+    <Project Path="src/GrapeTD.Storage/GrapeTD.Storage.csproj" />
+    <Project Path="src/GrapeTD.Tl/GrapeTD.Tl.csproj" />
+    <Project Path="src/GrapeTD.Transport/GrapeTD.Transport.csproj" />
+    <Project Path="src/GrapeTD.Updates/GrapeTD.Updates.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/GrapeTD.Vectors.csproj" />
+  </Folder>
+  <Folder Name="/tools/">
+    <Project Path="tools/GrapeTD.SchemaGen/GrapeTD.SchemaGen.csproj" />
+  </Folder>
+</Solution>

@@ -1,3 +1,5 @@
 /local/
 bin/
 obj/
+/.idea/
+/agent_msg.txt

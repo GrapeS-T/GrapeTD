@@ -19,6 +19,7 @@ public sealed partial class MtSession
     private readonly Dictionary<long, PendingCall> _callsByOuterId = [];
     private readonly List<PendingCall> _sendQueue = [];
     private readonly List<PendingCall> _late = [];
+    /// <summary>Service frames that did not fit the outbox; bounded so a stalled writer cannot grow it without limit.</summary>
     private readonly Queue<OutboundEnvelope> _pendingControl = new();
     private readonly HashSet<long> _seenIds = [];
     private readonly Queue<long> _seenOrder = new();
@@ -30,9 +31,24 @@ public sealed partial class MtSession
     private long _salt;
     private long _clockOffsetSeconds;
     private long _lastSentMessageId;
+    private readonly long[] _recentMessageIds = new long[256];
+    private int _recentNext;
+    private int _recentCount;
     private int _contentCount;
     private long _nextOperationId;
     private bool _stopping;
+
+    /// <summary>Length of a bare <c>bad_msg_notification</c> body.</summary>
+    private const int BadMsgNotificationLength = 4 + 8 + 4 + 4;
+
+    /// <summary>Seconds a client message id may trail the server clock.</summary>
+    private const int MessageIdPastSeconds = 300;
+
+    /// <summary>Seconds a client message id may lead the server clock.</summary>
+    private const int MessageIdFutureSeconds = 30;
+
+    /// <summary>Largest low 32-bit part of a client message id; ids are multiples of four.</summary>
+    private const long MessageIdFractionMask = 0xFFFF_FFFCL;
 
     // ---------------------------------------------------------------- commands
 
@@ -200,6 +216,13 @@ public sealed partial class MtSession
     private void FlushSendsCore()
     {
         FlushControls();
+        if (_pendingControl.Count > 0)
+        {
+            // Service traffic keeps priority: no new application envelope may overtake an
+            // ACK, state reply or state request that is still waiting for outbound space.
+            return;
+        }
+
         LinkSnapshot? snapshot = Volatile.Read(ref _linkSnapshot);
         while (snapshot is not null && _sendQueue.Count > 0)
         {
@@ -213,16 +236,20 @@ public sealed partial class MtSession
             if (call.CancelRequested != 0)
             {
                 _sendQueue.RemoveAt(0);
-                FailNotSent(call, "the caller canceled before the request was handed to the writer");
+                CancelWait(call);
                 continue;
             }
 
             if (_options.TimeProvider.GetTimestamp() >= call.DeadlineTimestamp)
             {
                 _sendQueue.RemoveAt(0);
-                FailNotSent(call, "the deadline expired before the request was handed to the writer");
+                ExpireWait(call);
                 continue;
             }
+
+            // This actor is the only producer. Wait for capacity before assigning IDs or encrypting.
+            if (_outbox.Reader.Count >= _options.OutboundCapacity)
+                return;
 
             OutboundEnvelope envelope;
             try
@@ -232,15 +259,25 @@ public sealed partial class MtSession
             catch (Exception error) when (error is InvalidDataException or InvalidOperationException)
             {
                 _sendQueue.RemoveAt(0);
-                FailNotSent(call, "the request could not be encrypted: " + error.Message);
+                if (call.WasHandedToWriter)
+                    EndWaitUncertain(call, new RpcOutcomeUnknownException(call.Method, call.OperationId,
+                        "the retry could not be encrypted before an outcome arrived"), "unknown");
+                else
+                    FailNotSent(call, "the request could not be encrypted: " + error.Message);
                 continue;
             }
 
             if (!_outbox.Writer.TryWrite(envelope))
+            {
+                CryptographicOperations.ZeroMemory(envelope.Payload);
                 return;
+            }
 
+            call.NextOuterMessageId = 0;
+            call.ForceContainer = false;
             _sendQueue.RemoveAt(0);
             call.Phase = CallPhase.HandedOff;
+            call.WasHandedToWriter = true;
             call.ReleaseAdmission(_admission);
         }
     }
@@ -265,8 +302,20 @@ public sealed partial class MtSession
         }
 
         var envelope = new OutboundEnvelope(snapshot.Generation, payload, kind, null);
-        if (!_outbox.Writer.TryWrite(envelope))
-            _pendingControl.Enqueue(envelope);
+        if (_outbox.Writer.TryWrite(envelope))
+            return;
+
+        if (_pendingControl.Count >= MaxPendingControl)
+        {
+            // The writer has been stalled for a whole control backlog. Dropping service frames
+            // would silently break ACK and state service, so the link is closed instead and the
+            // reconnect re-establishes the session through msgs_state_req.
+            CryptographicOperations.ZeroMemory(payload);
+            DetachLink();
+            return;
+        }
+
+        _pendingControl.Enqueue(envelope);
     }
 
     private void FlushAcks()
@@ -303,11 +352,15 @@ public sealed partial class MtSession
         byte[] payload;
         if (call.ForceContainer)
         {
-            call.ForceContainer = false;
             if (call.OuterMessageId != 0)
                 _callsByOuterId.Remove(call.OuterMessageId);
             // A msg_container itself is never content-related; only the messages inside it are.
-            long outerId = NextMessageId(contentRelated: false, out int outerSeqNo);
+            // A clock correction may have reserved the id so it is proven to sit above the inner
+            // message and inside the accepted window; it stays reserved until the write succeeds.
+            long outerId = call.NextOuterMessageId;
+            if (outerId == 0)
+                outerId = NextMessageId();
+            int outerSeqNo = AllocateSeqNo(contentRelated: false);
             call.OuterMessageId = outerId;
             _callsByOuterId[outerId] = call;
             payload = EncryptContainer(call, outerId, outerSeqNo);
@@ -376,18 +429,137 @@ public sealed partial class MtSession
     /// <summary>Monotonic message id with the server clock offset, and the matching sequence number.</summary>
     private long NextMessageId(bool contentRelated, out int seqNo)
     {
+        long id = NextMessageId();
+        seqNo = AllocateSeqNo(contentRelated);
+        return id;
+    }
+
+    /// <summary>
+    /// Monotonic message id with the server clock offset. The floor only moves forward, so an id
+    /// is never reused; a rejected clock epoch is restarted through <see cref="TryAllocateMessageId"/>.
+    /// </summary>
+    private long NextMessageId()
+    {
+        long candidate = CandidateMessageId();
+        _lastSentMessageId = Math.Max(_lastSentMessageId + 4, candidate);
+        RememberSentId(_lastSentMessageId);
+        return _lastSentMessageId;
+    }
+
+    /// <summary>
+    /// Remembers the ids handed out most recently. A clock correction may lower the monotonic
+    /// floor, and it must stay above every id the server could already have accepted; the ring
+    /// proves which of the newest ids that is.
+    /// </summary>
+    private void RememberSentId(long messageId)
+    {
+        _recentMessageIds[_recentNext] = messageId;
+        _recentNext = (_recentNext + 1) % _recentMessageIds.Length;
+        if (_recentCount < _recentMessageIds.Length)
+            _recentCount++;
+    }
+
+    /// <summary>
+    /// The newest recent id at or below the given bound, or zero when every recent id is above
+    /// it. Such an id may already have been accepted, so a fresh id must stay above it.
+    /// </summary>
+    private long NewestRecentIdAtOrBelow(long maxId)
+    {
+        long newest = 0;
+        for (int index = 0; index < _recentCount; index++)
+        {
+            long candidate = _recentMessageIds[index];
+            if (candidate <= maxId && candidate > newest)
+                newest = candidate;
+        }
+
+        return newest;
+    }
+
+    /// <summary>The highest id the server accepts for the given server time.</summary>
+    private static long MaxMessageId(long serverSeconds) =>
+        ((serverSeconds + MessageIdFutureSeconds) << 32) | MessageIdFractionMask;
+
+    /// <summary>The id the corrected clock alone would produce, before the monotonic floor.</summary>
+    private long CandidateMessageId()
+    {
         long utcTicks = _options.TimeProvider.GetUtcNow().UtcTicks - DateTime.UnixEpoch.Ticks;
         long seconds = utcTicks / TimeSpan.TicksPerSecond + _clockOffsetSeconds;
         long fraction = ((utcTicks % TimeSpan.TicksPerSecond) << 32) / TimeSpan.TicksPerSecond;
-        long candidate = (seconds << 32) | Math.Max(4, fraction & ~3L);
-        _lastSentMessageId = Math.Max(_lastSentMessageId + 4, candidate);
+        return (seconds << 32) | Math.Max(4, fraction & ~3L);
+    }
 
+    /// <summary>
+    /// Sequence number for the next message. Non-content-related messages quote the current
+    /// content count, so the counter is advanced only by content-related messages.
+    /// </summary>
+    private int AllocateSeqNo(bool contentRelated)
+    {
         if (_contentCount >= int.MaxValue / 2)
             throw new InvalidOperationException("The session content-related sequence counter is exhausted.");
 
-        seqNo = contentRelated ? 2 * _contentCount++ + 1 : 2 * _contentCount;
-        return _lastSentMessageId;
+        return contentRelated ? 2 * _contentCount++ + 1 : 2 * _contentCount;
     }
+
+    /// <summary>
+    /// Allocates a message id that is inside the server's accepted window after a clock
+    /// correction. The monotonic floor is lowered only when every id at or above it lies above
+    /// the upper bound. The restart point stays above every id the server could already have
+    /// accepted; when the recent history proves that no id was ever inside the window, the
+    /// window itself is unused and a fresh id may start there.
+    /// </summary>
+    /// <param name="serverSeconds">Corrected server time in seconds.</param>
+    /// <param name="aboveId">The new id must be greater than this one, for example the wrapped inner message.</param>
+    private bool TryAllocateMessageId(long serverSeconds, long aboveId, out long id)
+    {
+        long maxId = MaxMessageId(serverSeconds);
+        if (_lastSentMessageId > maxId)
+        {
+            // Every id above the floor is outside the accepted window, so the server rejected it.
+            // Restart above the newest id that may have been accepted, or at the window start when
+            // the complete recent history shows that no id was ever inside the window.
+            long accepted = NewestRecentIdAtOrBelow(maxId);
+            if (accepted == 0 && _recentCount >= _recentMessageIds.Length)
+            {
+                // Older ids fell out of the ring, so an accepted id cannot be ruled out.
+                id = 0;
+                return false;
+            }
+
+            _lastSentMessageId = Math.Max((serverSeconds << 32) - 4, accepted);
+        }
+
+        long next = Math.Max(_lastSentMessageId + 4, Math.Max(aboveId + 4, CandidateMessageId()));
+        while (IsRecentId(next) && next + 8 <= maxId)
+            next += 4;
+        if (next + 4 > maxId)
+        {
+            // No room left for the container id that must exceed the inner message.
+            id = 0;
+            return false;
+        }
+
+        _lastSentMessageId = next;
+        RememberSentId(next);
+        id = next;
+        return true;
+    }
+
+    /// <summary>True when the id was handed out recently, so it must not be sent again.</summary>
+    private bool IsRecentId(long messageId)
+    {
+        for (int index = 0; index < _recentCount; index++)
+        {
+            if (_recentMessageIds[index] == messageId)
+                return true;
+        }
+
+        return false;
+    }
+
+    /// <summary>Corrected server time in seconds, including the last clock correction.</summary>
+    private long ServerSecondsNow() =>
+        _options.TimeProvider.GetUtcNow().ToUnixTimeSeconds() + _clockOffsetSeconds;
 
     private void SendStateRequests()
     {
@@ -470,7 +642,7 @@ public sealed partial class MtSession
         if (padding is < MinPadding or > MaxPadding || (padding & 3) != 0)
             throw new InvalidDataException("Invalid MTProto padding.");
 
-        ValidateServerMessage(messageId, seqNo);
+        ValidateServerMessage(messageId, seqNo, allowClockSkew: IsClockCorrectionNotification(body));
         if ((seqNo & 1) != 0)
             Ack(messageId);
         if (!MarkSeen(messageId))
@@ -478,16 +650,42 @@ public sealed partial class MtSession
         ParsePayload(messageId, seqNo, body, allowContainer: true, gzipDepth: 0);
     }
 
-    private void ValidateServerMessage(long messageId, int seqNo)
+    private void ValidateServerMessage(long messageId, int seqNo, bool allowClockSkew)
     {
         if ((messageId & 1) == 0)
             throw new InvalidDataException("Server message id must be odd.");
-        long serverSeconds = messageId >> 32;
-        long localSeconds = _options.TimeProvider.GetUtcNow().ToUnixTimeSeconds() + _clockOffsetSeconds;
-        if (serverSeconds - localSeconds is < -300 or > 30)
-            throw new InvalidDataException("Server message id is outside the accepted time window.");
+        if (!allowClockSkew)
+        {
+            long serverSeconds = messageId >> 32;
+            long localSeconds = ServerSecondsNow();
+            if (serverSeconds - localSeconds is < -MessageIdPastSeconds or > MessageIdFutureSeconds)
+                throw new InvalidDataException("Server message id is outside the accepted time window.");
+        }
+
         if (seqNo < 0)
             throw new InvalidDataException("Negative server sequence number.");
+    }
+
+    /// <summary>
+    /// True for a <c>bad_msg_notification</c> with code 16 or 17 that names one of our own sends
+    /// that already reached the writer. Such a notification is the only message allowed to arrive
+    /// outside the ordinary server-time window: it carries the server time that has to replace our
+    /// wrong clock. A correlation that never reached the writer cannot prove the server saw a
+    /// wrong clock, so everything else, including notifications about unknown message ids, stays
+    /// subject to the ordinary check.
+    /// </summary>
+    private bool IsClockCorrectionNotification(ReadOnlySpan<byte> body)
+    {
+        if (body.Length != BadMsgNotificationLength)
+            return false;
+        if (BinaryPrimitives.ReadUInt32LittleEndian(body) != SessionService.BadMsgNotificationId)
+            return false;
+        int code = BinaryPrimitives.ReadInt32LittleEndian(body[16..]);
+        if (code is not (16 or 17))
+            return false;
+        long badMessageId = BinaryPrimitives.ReadInt64LittleEndian(body[4..]);
+        return FindByMessageId(badMessageId) is { } call
+            && call.Phase is CallPhase.HandedOff or CallPhase.AwaitingState;
     }
 
     private bool MarkSeen(long messageId)
@@ -637,8 +835,8 @@ public sealed partial class MtSession
         {
             case 16:
             case 17:
-                AdjustClock(notificationId);
-                Reenvelope(call, "bad_msg_notification " + code);
+                if (call is not null)
+                    OnClockRejection(call, badMessageId, notificationId, code);
                 break;
             case 18:
                 Reenvelope(call, "msg_id low bits");
@@ -672,11 +870,101 @@ public sealed partial class MtSession
         }
     }
 
+    /// <summary>
+    /// Applies a time rejection (code 16 or 17) to the one call the notification names. The clock
+    /// is corrected from the authenticated notification, then the envelope is rebuilt with ids that
+    /// are valid on the corrected clock; the application call, its sequence number and its
+    /// <c>req_msg_id</c> correlation survive the rebuild.
+    /// </summary>
+    /// <remarks>
+    /// A notification that names the inner message rejects that message, so the retry needs a new
+    /// <c>req_msg_id</c>; a notification that names the container rejects only the container, so
+    /// the inner id is carried into a fresh container. When the corrected clock cannot place a
+    /// container above the existing inner id, the inner id is kept and the outcome is reported as
+    /// unknown: the inner may already have run before the correction, and the authenticated
+    /// rejection proves nothing about it.
+    /// </remarks>
+    /// <param name="call">The call whose send the notification rejects.</param>
+    /// <param name="badMessageId">The inner or outer id the server rejected.</param>
+    /// <param name="notificationId">The authenticated server message id that carries the server clock.</param>
+    /// <param name="code">The notification code: 16 (too low) or 17 (too high).</param>
+    private void OnClockRejection(PendingCall call, long badMessageId, long notificationId, int code)
+    {
+        if (call.Phase is not (CallPhase.HandedOff or CallPhase.AwaitingState))
+            return;
+        AdjustClock(notificationId);
+        if (call.WaitEnded)
+            return;
+
+        if (call.ProtocolRetries >= MaxProtocolRetries)
+        {
+            FailUnknown(call, "protocol re-enveloping limit reached: bad_msg_notification " + code);
+            return;
+        }
+
+        long serverSeconds = ServerSecondsNow();
+        long innerId = call.RequestMessageId;
+        bool outerRejected = badMessageId == call.OuterMessageId && badMessageId != call.RequestMessageId;
+        long outerId;
+
+        if (outerRejected)
+        {
+            // The container was rejected before its contents were processed, so the inner message
+            // itself is not proven bad: the protocol allows carrying it in a fresh container. That
+            // stays valid only while the corrected clock can place the inner and a container above
+            // it inside the accepted window. Otherwise the inner keeps its id: it may already have
+            // been executed before the correction, and the authenticated rejection names only the
+            // container, so no safe continuation exists.
+            if (!TryAllocateMessageId(serverSeconds, innerId, out outerId))
+            {
+                FailUnknown(call,
+                    "the corrected clock leaves no container id above the rejected request, and its execution cannot be ruled out");
+                return;
+            }
+        }
+        else
+        {
+            // The notification names the message itself, so that id is definitively rejected:
+            // the retry needs a fresh req_msg_id, which is what later settles the result.
+            if (!TryAllocateMessageId(serverSeconds, 0, out innerId))
+            {
+                FailUnknown(call, "no message id fits the corrected server clock");
+                return;
+            }
+
+            ReplaceRequestId(call, innerId);
+            if (!TryAllocateMessageId(serverSeconds, innerId, out outerId))
+            {
+                FailUnknown(call, "no container id fits above the corrected request id");
+                return;
+            }
+        }
+
+        call.NextOuterMessageId = outerId;
+        call.ProtocolRetries++;
+        call.ForceContainer = true;
+        QueueCall(call);
+        call.Activity?.AddEvent(new ActivityEvent("mtproto.reenvelope",
+            tags: new ActivityTagsCollection
+            {
+                ["reason"] = "bad_msg_notification " + code,
+                ["attempt"] = call.ProtocolRetries,
+            }));
+    }
+
+    /// <summary>Moves the call's correlation to the id that the retry will actually carry.</summary>
+    private void ReplaceRequestId(PendingCall call, long innerId)
+    {
+        if (call.RequestMessageId != 0)
+            _callsByMessageId.Remove(call.RequestMessageId);
+        call.RequestMessageId = innerId;
+        _callsByMessageId[innerId] = call;
+    }
+
     private void AdjustClock(long notificationId)
     {
         long serverSeconds = notificationId >> 32;
-        long localSeconds = _options.TimeProvider.GetUtcNow().ToUnixTimeSeconds() + _clockOffsetSeconds;
-        _clockOffsetSeconds += serverSeconds - localSeconds;
+        _clockOffsetSeconds += serverSeconds - ServerSecondsNow();
         PublishAuthState();
     }
 
@@ -846,10 +1134,21 @@ public sealed partial class MtSession
 
         call.ProtocolRetries++;
         call.ForceContainer = true;
-        call.Phase = CallPhase.Queued;
+        QueueCall(call);
         call.Activity?.AddEvent(new ActivityEvent("mtproto.reenvelope",
             tags: new ActivityTagsCollection { ["reason"] = reason, ["attempt"] = call.ProtocolRetries }));
-        _sendQueue.Insert(0, call);
+    }
+
+    /// <summary>
+    /// Puts a call back in front of the send queue. Repeated or duplicated service notices can
+    /// name a send that is already waiting, so the call is never queued twice: a duplicate entry
+    /// would hand the same request to the writer twice.
+    /// </summary>
+    private void QueueCall(PendingCall call)
+    {
+        call.Phase = CallPhase.Queued;
+        if (!_sendQueue.Contains(call))
+            _sendQueue.Insert(0, call);
     }
 
     private void FailNotSent(PendingCall call, string reason)
@@ -938,16 +1237,8 @@ public sealed partial class MtSession
         foreach (PendingCall call in canceled)
         {
             if (call.Phase == CallPhase.Queued)
-            {
                 _sendQueue.Remove(call);
-                FailNotSent(call, "the caller canceled before the request was handed to the writer");
-            }
-            else
-            {
-                EndWaitUncertain(call,
-                    new OperationCanceledException("The caller canceled after the request was handed to the writer.",
-                        call.UserToken), "canceled_late");
-            }
+            CancelWait(call);
         }
     }
 
@@ -968,17 +1259,28 @@ public sealed partial class MtSession
         foreach (PendingCall call in expired)
         {
             if (call.Phase == CallPhase.Queued)
-            {
                 _sendQueue.Remove(call);
-                FailNotSent(call, "the deadline expired before the request was handed to the writer");
-            }
-            else
-            {
-                EndWaitUncertain(call,
-                    new RpcOutcomeUnknownException(call.Method, call.OperationId,
-                        "the deadline expired before an outcome arrived"), "deadline_unknown");
-            }
+            ExpireWait(call);
         }
+    }
+
+    private void CancelWait(PendingCall call)
+    {
+        if (call.WasHandedToWriter)
+            EndWaitUncertain(call,
+                new OperationCanceledException("The caller canceled after the request was handed to the writer.",
+                    call.UserToken), "canceled_late");
+        else
+            FailNotSent(call, "the caller canceled before the request was handed to the writer");
+    }
+
+    private void ExpireWait(PendingCall call)
+    {
+        if (call.WasHandedToWriter)
+            EndWaitUncertain(call, new RpcOutcomeUnknownException(call.Method, call.OperationId,
+                "the deadline expired before an outcome arrived"), "deadline_unknown");
+        else
+            FailNotSent(call, "the deadline expired before the request was handed to the writer");
     }
 
     private void EvictLateResults()
@@ -1009,7 +1311,7 @@ public sealed partial class MtSession
     {
         foreach (PendingCall call in _calls.ToArray())
         {
-            bool notSent = call.Phase == CallPhase.Queued;
+            bool notSent = !call.WasHandedToWriter;
             RemoveCall(call);
             call.DisposeRegistration();
             if (!call.WaitEnded)

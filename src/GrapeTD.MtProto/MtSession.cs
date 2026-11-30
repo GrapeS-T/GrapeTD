@@ -34,6 +34,7 @@ public sealed partial class MtSession : IAsyncDisposable
     internal const int MaxLateResults = 128;
     internal const int MaxProtocolRetries = 3;
     internal const int MaxStateRequestBatches = 32;
+    internal const int MaxPendingControl = 64;
     internal const int MinPadding = 12;
     internal const int MaxPadding = 1024;
     internal const int ExternalHeaderLength = 24;
@@ -376,6 +377,9 @@ public sealed partial class MtSession : IAsyncDisposable
 
     /// <summary>Test seam: number of admitted calls still waiting for outbound space.</summary>
     internal int QueuedCountForTest => Volatile.Read(ref _queuedCount);
+
+    /// <summary>Test seam: service frames that did not fit the outbox and are waiting for it.</summary>
+    internal int PendingControlCountForTest => _pendingControl.Count;
 
     /// <summary>Test seam: injects a link failure event for an explicit generation.</summary>
     internal void SimulateLinkFailure(long generation, Exception error) =>

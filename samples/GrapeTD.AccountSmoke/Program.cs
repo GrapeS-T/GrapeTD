@@ -83,7 +83,14 @@ try
         updateDeadline.CancelAfter(TimeSpan.FromSeconds(30));
         if (reply is UpdateShortSentMessage sentReply)
         {
-            while ((await sentSubscription.ReadAsync(updateDeadline.Token)).Payload.Id != sentReply.Id) { }
+            while (true)
+            {
+                var update = await sentSubscription.ReadAsync(updateDeadline.Token);
+                if (update.Payload.Id != sentReply.Id)
+                    continue;
+                client.Updates.Acknowledge(update);
+                break;
+            }
         }
         else
         {

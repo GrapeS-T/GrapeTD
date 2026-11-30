@@ -40,6 +40,8 @@ public sealed class UpdateEngine : IAsyncDisposable
     private readonly List<UpdateEngineNotice> _pendingNotices = [];
     private readonly Queue<UpdatesEnvelope> _globalBuffer = new();
     private readonly Queue<UpdatesEnvelope> _startBuffer = new();
+    private readonly AutoAckSequence _autoGlobalPts = new() { Scope = UpdateScope.GlobalPts };
+    private readonly AutoAckSequence _autoGlobalQts = new() { Scope = UpdateScope.GlobalQts };
 
     private GlobalCursors _globalEngine;
     private GlobalCursors _globalAck;
@@ -59,6 +61,8 @@ public sealed class UpdateEngine : IAsyncDisposable
     private bool _disposed;
     private bool _hasCheckpoint;
     private bool _flushingNotices;
+    private bool _autoAckActive;
+    private AutoAckSequence? _differenceGate;
 
     public UpdateEngine(UpdateEngineOptions? options, IUpdateBackend backend, PeerStore? peers = null)
     {
@@ -112,6 +116,7 @@ public sealed class UpdateEngine : IAsyncDisposable
                 _hasCheckpoint = false;
                 _globalEngine = GlobalCursors.Empty;
                 _globalAck = GlobalCursors.Empty;
+                RebaseGlobalAutoAckLocked();
                 return;
             }
 
@@ -125,6 +130,7 @@ public sealed class UpdateEngine : IAsyncDisposable
             _globalEngine = checkpoint.Global;
             _globalAck = checkpoint.Global;
             _globalGap = checkpoint.GlobalGap;
+            RebaseGlobalAutoAckLocked();
             foreach (var (channelId, pts) in checkpoint.ChannelPts)
             {
                 bool inGap = checkpoint.ChannelsInGap.Contains(channelId);
@@ -137,6 +143,7 @@ public sealed class UpdateEngine : IAsyncDisposable
                     Broken = checkpoint.BrokenChannels.Contains(channelId),
                     RequiresReset = checkpoint.ChannelsRequiringReset.Contains(channelId),
                 };
+                channel.AutoAck.Rebase(pts);
                 AddChannelLocked(channel);
             }
             if (checkpoint.Peers.Count != 0)
@@ -174,6 +181,7 @@ public sealed class UpdateEngine : IAsyncDisposable
                 {
                     _globalEngine = state;
                     _globalAck = state;
+                    RebaseGlobalAutoAckLocked();
                 }
             }
             else
@@ -183,21 +191,16 @@ public sealed class UpdateEngine : IAsyncDisposable
                     // Any restart reconciles from the saved checkpoint, not only a checkpoint that
                     // was already marked as broken.
                     _globalGap = true;
+                    RebaseGlobalAutoAckLocked();
                     foreach (var (channelId, channel) in _channels)
                     {
                         if (channel.RequiresReset)
                             continue;
-                        if (channel.Broken)
-                        {
-                            var key = new PeerKey(PeerKind.Channel, channelId);
-                            if (_peers is null || !_peers.TryGetFull(key, out _))
-                            {
-                                AddNoticeLocked(
-                                    new UpdateEngineNotice(UpdateNoticeKind.PeerResolutionRequired, channelId));
-                                continue;
-                            }
-                            channel.Broken = false;
-                        }
+                        // A broken channel is not decided here: the ordinary resolver behind
+                        // IUpdateBackend gets one attempt and only a real resolution failure
+                        // marks it broken again. A cold peer table is not proof of unresolvability.
+                        channel.Broken = false;
+                        channel.AutoAck.Rebase(channel.AckPts);
                         channel.Gap = true;
                         channel.EpisodeOpen = true;
                         EnsureChannelRecoveryLocked(channelId);
@@ -294,6 +297,11 @@ public sealed class UpdateEngine : IAsyncDisposable
     /// point is monotonic and never passes the engine state; while that sequence is in a gap or
     /// needs a reset the call is ignored, because delivered events have not filled it.
     /// </summary>
+    /// <remarks>
+    /// An explicit acknowledgment is the application's own confirmation, so it also re-bases the
+    /// automatic point of that sequence: after a failed or dropped handler delivery, acknowledging
+    /// here is what resumes automatic advancement.
+    /// </remarks>
     public void Acknowledge(UpdateCursor cursor)
     {
         lock (_gate)
@@ -304,11 +312,17 @@ public sealed class UpdateEngine : IAsyncDisposable
             {
                 case UpdateScope.GlobalPts:
                     if (!_globalGap && cursor.Pts > _globalAck.Pts && cursor.Pts <= _globalEngine.Pts)
+                    {
                         _globalAck = _globalAck with { Pts = cursor.Pts };
+                        RebaseAfterExplicitAckLocked(_autoGlobalPts, cursor.Pts);
+                    }
                     break;
                 case UpdateScope.GlobalQts:
                     if (!_globalGap && cursor.Qts > _globalAck.Qts && cursor.Qts <= _globalEngine.Qts)
+                    {
                         _globalAck = _globalAck with { Qts = cursor.Qts };
+                        RebaseAfterExplicitAckLocked(_autoGlobalQts, cursor.Qts);
+                    }
                     break;
                 case UpdateScope.GlobalSeq:
                     if (!_globalGap && cursor.Seq > _globalAck.Seq && cursor.Seq <= _globalEngine.Seq)
@@ -324,6 +338,7 @@ public sealed class UpdateEngine : IAsyncDisposable
                         && cursor.Pts > channel.AckPts && cursor.Pts <= channel.Pts)
                     {
                         channel.AckPts = cursor.Pts;
+                        RebaseAfterExplicitAckLocked(channel.AutoAck, cursor.Pts);
                     }
                     break;
                 case UpdateScope.None:
@@ -390,7 +405,11 @@ public sealed class UpdateEngine : IAsyncDisposable
             if (_disposed)
                 return;
             if (!_channels.ContainsKey(channelId) && TryMakeChannelRoomLocked(channelId))
-                AddChannelLocked(new ChannelState(channelId) { Pts = pts, AckPts = pts });
+            {
+                var channel = new ChannelState(channelId) { Pts = pts, AckPts = pts };
+                channel.AutoAck.Rebase(pts);
+                AddChannelLocked(channel);
+            }
         }
         FlushNotices();
     }
@@ -406,6 +425,7 @@ public sealed class UpdateEngine : IAsyncDisposable
             _globalAck = cursors;
             _globalGap = false;
             _globalDecodeFailed = false;
+            RebaseGlobalAutoAckLocked();
             _globalBuffer.Clear();
             _globalBufferedEvents = 0;
             _globalBufferOverflow = false;
@@ -430,6 +450,7 @@ public sealed class UpdateEngine : IAsyncDisposable
             _globalAck = state;
             _globalGap = false;
             _globalDecodeFailed = false;
+            RebaseGlobalAutoAckLocked();
             _globalBuffer.Clear();
             _globalBufferedEvents = 0;
             _globalBufferOverflow = false;
@@ -744,16 +765,91 @@ public sealed class UpdateEngine : IAsyncDisposable
     {
         if (_subscriptions.Count == 0)
             return;
+
+        // Automatic confirmation covers only sequences the engine can follow from explicit
+        // cursors. An envelope seq/date is a container property, not a consumer event, so it never
+        // participates here; it keeps the explicit Acknowledge contract.
+        AutoAckSequence? sequence = null;
+        bool tracked = false;
+        if (_autoAckActive)
+        {
+            switch (update.Cursor.Scope)
+            {
+                case UpdateScope.GlobalPts:
+                case UpdateScope.ChannelPts:
+                case UpdateScope.GlobalQts:
+                    sequence = SequenceForLocked(update.Cursor);
+                    tracked = sequence is not null;
+                    break;
+                default:
+                    if (_applyingDifference)
+                    {
+                        // A cursor-less payload inside a difference (new_messages, a managed
+                        // encrypted message) is covered by the difference's own point, but it must
+                        // gate that point: its handlers have not settled yet.
+                        sequence = _differenceGate;
+                    }
+                    break;
+            }
+        }
+
+        AutoAckTicket? ticket = null;
+        if (sequence is not null)
+        {
+            if (!tracked)
+            {
+                ticket = new AutoAckTicket(sequence, UpdateCursor.None);
+            }
+            else
+            {
+                long value = CursorValue(update.Cursor);
+                long count = CursorCount(update.Cursor);
+                if (value <= sequence.Covered)
+                {
+                    // Already covered by an authoritative point or an earlier event.
+                    sequence = null;
+                }
+                else if (value - count == sequence.Covered
+                    || (ReferenceEquals(sequence, _differenceGate) && _applyingDifference))
+                {
+                    // Live events must be contiguous. Inside a difference the envelope's own
+                    // order is authoritative and its final point covers the cursor-less payloads
+                    // in between, so the gate sequence accepts them in order.
+                    sequence.Covered = value;
+                    ticket = new AutoAckTicket(sequence, update.Cursor);
+                }
+                else
+                {
+                    // A hole: something between the covered point and this event was never
+                    // delivered, so no automatic path may confirm it.
+                    sequence.Blocked = true;
+                    sequence = null;
+                }
+            }
+        }
+
         var delivered = new DeliveredUpdate
         {
             Payload = update.Payload,
             Cursor = update.Cursor,
             Category = update.Category,
             CoalesceKey = update.CoalesceKey,
+            Ticket = ticket,
         };
+        bool matchedHandler = false;
+        bool manualAccepted = false;
         foreach (var subscription in _subscriptions)
         {
-            switch (subscription.Publish(delivered))
+            bool trackedHere = ticket is not null && subscription.AutoAck
+                && subscription.Matches(update.Payload);
+            if (trackedHere)
+            {
+                ++ticket!.Remaining;
+                matchedHandler = true;
+            }
+
+            var outcome = subscription.Publish(delivered);
+            switch (outcome)
             {
                 case PublishOutcome.NormalOverflow:
                     AddNoticeLocked(new UpdateEngineNotice(UpdateNoticeKind.ResyncRequired));
@@ -762,8 +858,66 @@ public sealed class UpdateEngine : IAsyncDisposable
                     AddNoticeLocked(new UpdateEngineNotice(UpdateNoticeKind.LiveEventsLost));
                     break;
             }
+
+            if (outcome is not (PublishOutcome.Accepted or PublishOutcome.Coalesced))
+            {
+                if (trackedHere)
+                {
+                    // The handler never received it (overflow, closed or excluded by its options):
+                    // that is not processing, so the sequence stops advancing.
+                    --ticket!.Remaining;
+                    sequence!.Blocked = true;
+                }
+                continue;
+            }
+
+            if (sequence is not null && !subscription.AutoAck)
+            {
+                // A manual subscription owns this event and the engine cannot know when it is
+                // processed; only the application's explicit acknowledgment may pass it.
+                manualAccepted = true;
+            }
+        }
+
+        if (sequence is null)
+            return;
+        if (ticket!.Remaining > 0)
+        {
+            // Every handler that took the ticket settles it exactly once, so the pending count
+            // must be registered before any early return.
+            ++sequence.Pending;
+        }
+        if (manualAccepted || !matchedHandler)
+        {
+            // No automatic handler claims this event, or a manual consumer owns it: filtering it
+            // out is not processing it, so the automatic point stops here.
+            sequence.Blocked = true;
         }
     }
+
+    private AutoAckSequence? SequenceForLocked(UpdateCursor cursor) => cursor.Scope switch
+    {
+        UpdateScope.GlobalPts => _autoGlobalPts,
+        UpdateScope.GlobalQts => _autoGlobalQts,
+        UpdateScope.ChannelPts => _channels.TryGetValue(cursor.ChannelId, out var channel) ? channel.AutoAck : null,
+        _ => null,
+    };
+
+    private static long CursorValue(UpdateCursor cursor) => cursor.Scope switch
+    {
+        UpdateScope.GlobalPts => cursor.Pts,
+        UpdateScope.ChannelPts => cursor.Pts,
+        UpdateScope.GlobalQts => cursor.Qts,
+        _ => 0,
+    };
+
+    private static long CursorCount(UpdateCursor cursor) => cursor.Scope switch
+    {
+        UpdateScope.GlobalPts => cursor.PtsCount,
+        UpdateScope.ChannelPts => cursor.PtsCount,
+        UpdateScope.GlobalQts => cursor.QtsCount,
+        _ => 0,
+    };
 
     private void BufferGlobalLocked(UpdateEvent update) => BufferGlobalEventsLocked([update]);
 
@@ -1077,6 +1231,7 @@ public sealed class UpdateEngine : IAsyncDisposable
         // for both live and acknowledged cursors. Channel points are untouched.
         _globalEngine = state;
         _globalAck = state;
+        RebaseGlobalAutoAckLocked();
         _globalBufferOverflow = false;
         _globalBufferedEvents = 0;
         return DrainGlobalBufferLocked();
@@ -1093,6 +1248,7 @@ public sealed class UpdateEngine : IAsyncDisposable
         // behind the live gap it is closing. A break inside it means this attempt is unusable.
         _applyingDifference = true;
         _differenceInconsistent = false;
+        _differenceGate = _autoGlobalPts;
         try
         {
             foreach (var update in envelope.Updates)
@@ -1105,6 +1261,7 @@ public sealed class UpdateEngine : IAsyncDisposable
         finally
         {
             _applyingDifference = false;
+            _differenceGate = null;
         }
 
         if (!_differenceInconsistent && envelope.Date > _globalEngine.Date)
@@ -1119,6 +1276,11 @@ public sealed class UpdateEngine : IAsyncDisposable
             Math.Max(_globalEngine.Qts, cursors.Qts),
             Math.Max(_globalEngine.Seq, cursors.Seq),
             Math.Max(_globalEngine.Date, cursors.Date));
+        // The difference point is authoritative coverage: every event up to it was either
+        // delivered above or does not exist. It may only be covered when no cursor-less payload
+        // in the same envelope is still unclaimed or unsettled, because this point would cover it.
+        if (!_autoGlobalPts.Blocked && _autoGlobalPts.Pending == 0)
+            CoverAutoAckLocked(_autoGlobalPts, _globalEngine.Pts);
     }
 
     private bool DrainGlobalBufferLocked()
@@ -1133,6 +1295,8 @@ public sealed class UpdateEngine : IAsyncDisposable
                 return false; // the sequence broke again; recovery restarts from the engine point
         }
         _globalBufferedEvents = 0;
+        CommitGlobalAutoAckLocked();
+        TryCommitAutoAckLocked(_autoGlobalQts);
         AddNoticeLocked(new UpdateEngineNotice(UpdateNoticeKind.GapRecovered));
         return true;
     }
@@ -1215,11 +1379,19 @@ public sealed class UpdateEngine : IAsyncDisposable
                         else
                         {
                             if (result.NewPts > channel.Pts)
+                            {
                                 channel.Pts = result.NewPts;
+                                // The response's pts is authoritative coverage for this channel,
+                                // but never across cursor-less payloads whose handlers are pending
+                                // or unclaimed.
+                                if (!channel.AutoAck.Blocked && channel.AutoAck.Pending == 0)
+                                    CoverAutoAckLocked(channel.AutoAck, channel.Pts);
+                            }
                             bool drained = !result.Final || DrainChannelBufferLocked(channel);
                             if (result.Final && drained)
                             {
                                 channel.Gap = false;
+                                TryCommitAutoAckLocked(channel.AutoAck);
                                 if (channel.EpisodeOpen)
                                 {
                                     channel.EpisodeOpen = false;
@@ -1261,6 +1433,16 @@ public sealed class UpdateEngine : IAsyncDisposable
     private async Task<bool> ResetChannelFromHistoryAsync(long channelId, ChannelDifferenceResult result,
         CancellationToken cancellationToken)
     {
+        if (_options.ApplyChannelHistoryWindowAsync is not { } apply)
+        {
+            // Nobody can install the replacement window, so the local window was not replaced and
+            // the channel did not recover. Claiming success here would also move the checkpoint
+            // past history the application never received.
+            MarkChannelResetRequiredLocked(channelId);
+            FlushNotices();
+            return false;
+        }
+
         if (!_options.AllowChannelResetOnTooLong)
         {
             MarkChannelResetRequiredLocked(channelId);
@@ -1339,16 +1521,13 @@ public sealed class UpdateEngine : IAsyncDisposable
             Users = window.Users,
             Chats = window.Chats,
         };
-        if (_options.ApplyChannelHistoryWindowAsync is { } apply)
+        try { await apply(replacement, cancellationToken).ConfigureAwait(false); }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { return false; }
+        catch (Exception)
         {
-            try { await apply(replacement, cancellationToken).ConfigureAwait(false); }
-            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { return false; }
-            catch (Exception)
-            {
-                MarkChannelResetRequiredLocked(channelId);
-                FlushNotices();
-                return false;
-            }
+            MarkChannelResetRequiredLocked(channelId);
+            FlushNotices();
+            return false;
         }
 
         lock (_gate)
@@ -1362,6 +1541,7 @@ public sealed class UpdateEngine : IAsyncDisposable
 
             // The history window replaces the local window; its messages are not new updates.
             channel.Pts = dialogPts.Value;
+            CoverAutoAckLocked(channel.AutoAck, channel.Pts);
             channel.Buffer.Clear();
             channel.BufferOverflow = false;
             AddNoticeLocked(new UpdateEngineNotice(UpdateNoticeKind.HistoryWindowReplaced, channelId, replacement));
@@ -1373,6 +1553,7 @@ public sealed class UpdateEngine : IAsyncDisposable
     {
         _applyingDifference = true;
         _differenceInconsistent = false;
+        _differenceGate = _channels.TryGetValue(channelId, out var gated) ? gated.AutoAck : null;
         try
         {
             foreach (var update in envelope.Updates)
@@ -1396,6 +1577,7 @@ public sealed class UpdateEngine : IAsyncDisposable
         finally
         {
             _applyingDifference = false;
+            _differenceGate = null;
         }
         return !_differenceInconsistent;
     }
@@ -1433,10 +1615,11 @@ public sealed class UpdateEngine : IAsyncDisposable
 
     // ----------------------------------------------------------------- helpers
 
-    private UpdateSubscription AddSubscriptionLocked(UpdateSubscriptionOptions? options, Type? filter)
+    private UpdateSubscription AddSubscriptionLocked(UpdateSubscriptionOptions? options, Type? filter,
+        bool autoAck = false)
     {
         options ??= new UpdateSubscriptionOptions { Capacity = _options.DefaultSubscriptionCapacity };
-        var subscription = new UpdateSubscription(options, filter, OnSubscriptionRemoved);
+        var subscription = new UpdateSubscription(options, filter, autoAck, OnSubscriptionRemoved, DropAutoAck);
         _subscriptions.Add(subscription);
         return subscription;
     }
@@ -1447,10 +1630,127 @@ public sealed class UpdateEngine : IAsyncDisposable
             _subscriptions.Remove(subscription);
     }
 
+    private void RebaseGlobalAutoAckLocked()
+    {
+        _autoGlobalPts.Rebase(_globalAck.Pts);
+        _autoGlobalQts.Rebase(_globalAck.Qts);
+    }
+
+    private static void RebaseAfterExplicitAckLocked(AutoAckSequence sequence, long acknowledged)
+    {
+        // An explicit acknowledgment is the application's own confirmation. It re-bases the
+        // automatic point only when it moves forward or when a failed delivery had blocked it;
+        // otherwise outstanding handler deliveries stay in flight and settle on their own.
+        if (sequence.Blocked || acknowledged >= sequence.Covered)
+            sequence.Rebase(acknowledged);
+    }
+
+    /// <summary>Records an authoritative point reached without any event to process.</summary>
+    private void CoverAutoAckLocked(AutoAckSequence sequence, long value)
+    {
+        if (value > sequence.Covered)
+            sequence.Covered = value;
+        TryCommitAutoAckLocked(sequence);
+    }
+
+    private void CompleteAutoAck(AutoAckTicket? ticket, Exception? failure)
+    {
+        if (ticket is null)
+            return;
+        lock (_gate)
+        {
+            var sequence = ticket.Sequence;
+            if (ticket.Generation != sequence.Generation)
+                return;
+            if (failure is not null)
+                sequence.Blocked = true;
+            else if (CursorValue(ticket.Cursor) > sequence.Covered)
+                sequence.Covered = CursorValue(ticket.Cursor);
+            if (--ticket.Remaining > 0)
+                return;
+            if (sequence.Pending > 0)
+                --sequence.Pending;
+            if (failure is null)
+                TryCommitAutoAckLocked(sequence);
+        }
+    }
+
+    private void DropAutoAck(AutoAckTicket ticket)
+    {
+        lock (_gate)
+        {
+            var sequence = ticket.Sequence;
+            if (ticket.Generation != sequence.Generation)
+                return;
+            sequence.Blocked = true;
+            if (--ticket.Remaining > 0)
+                return;
+            if (sequence.Pending > 0)
+                --sequence.Pending;
+        }
+    }
+
+    /// <summary>
+    /// Commits the automatic point of one sequence once every delivered event settled and nothing
+    /// was dropped. It applies the same gates as <see cref="Acknowledge"/> and never passes the
+    /// engine point, so a gap, a reset or a resync never becomes a confirmed checkpoint.
+    /// </summary>
+    private void TryCommitAutoAckLocked(AutoAckSequence sequence)
+    {
+        if (_disposed || !_autoAckActive || sequence.Blocked || sequence.Pending != 0)
+            return;
+        if (_subscriptions.Exists(static subscription => subscription.RequiresResync))
+            return;
+        switch (sequence.Scope)
+        {
+            case UpdateScope.GlobalPts:
+                if (_globalGap || _globalDecodeFailed)
+                    return;
+                int pts = (int)Math.Min(sequence.Covered, _globalEngine.Pts);
+                if (pts > _globalAck.Pts)
+                    _globalAck = _globalAck with { Pts = pts };
+                break;
+            case UpdateScope.GlobalQts:
+                if (_globalGap || _globalDecodeFailed)
+                    return;
+                int qts = (int)Math.Min(sequence.Covered, _globalEngine.Qts);
+                if (qts > _globalAck.Qts)
+                    _globalAck = _globalAck with { Qts = qts };
+                break;
+            case UpdateScope.ChannelPts:
+                if (!_channels.TryGetValue(sequence.ChannelId, out var channel))
+                    return;
+                if (channel.Gap || channel.RequiresReset || channel.Broken)
+                    return;
+                int channelPts = (int)Math.Min(sequence.Covered, channel.Pts);
+                if (channelPts > channel.AckPts)
+                    channel.AckPts = channelPts;
+                break;
+            default:
+                break;
+        }
+    }
+
+    private void CommitGlobalAutoAckLocked() => TryCommitAutoAckLocked(_autoGlobalPts);
+
     private IDisposable StartHandler<T>(object handler, UpdateSubscriptionOptions? options)
         where T : class
     {
-        var subscription = Subscribe<T>(options);
+        UpdateSubscription subscription;
+        lock (_gate)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            if (!_autoAckActive)
+            {
+                // Automatic acknowledgment starts only now: points reached before any handler
+                // existed were not processed by the application, so they are not inherited.
+                _autoAckActive = true;
+                RebaseGlobalAutoAckLocked();
+                foreach (var channel in _channels.Values)
+                    channel.AutoAck.Rebase(channel.AckPts);
+            }
+            subscription = AddSubscriptionLocked(options, typeof(T), autoAck: true);
+        }
         var stop = new CancellationTokenSource();
         var pump = Task.Run(async () =>
         {
@@ -1459,16 +1759,41 @@ public sealed class UpdateEngine : IAsyncDisposable
                 while (true)
                 {
                     var delivered = await subscription.ReadAsync(stop.Token).ConfigureAwait(false);
-                    if (handler is Action<T> action)
-                        action(delivered.Payload);
-                    else
-                        await ((Func<T, ValueTask>)handler)(delivered.Payload).ConfigureAwait(false);
+                    Exception? failure = null;
+                    try
+                    {
+                        if (handler is Action<T> action)
+                            action((T)delivered.Payload);
+                        else
+                            await ((Func<T, ValueTask>)handler)((T)delivered.Payload).ConfigureAwait(false);
+                    }
+                    catch (Exception error)
+                    {
+                        // The default typed handler neither swallows the error nor confirms the
+                        // event: the sequence stops advancing until an explicit acknowledgment.
+                        failure = error;
+                    }
+                    CompleteAutoAck(delivered.Ticket, failure);
+                    if (failure is not null)
+                        ReportHandlerFailure(failure);
                 }
             }
             catch (OperationCanceledException) when (stop.IsCancellationRequested) { }
             catch (ChannelClosedException) { }
+            catch (ObjectDisposedException) { }
         });
-        return new HandlerToken<T>(stop, subscription, pump);
+        return new HandlerToken(stop, subscription, pump);
+    }
+
+    private void ReportHandlerFailure(Exception error)
+    {
+        lock (_gate)
+        {
+            if (_disposed)
+                return;
+            AddNoticeLocked(new UpdateEngineNotice(UpdateNoticeKind.HandlerFailed, Payload: error));
+        }
+        FlushNotices();
     }
 
     private async Task<bool> DelayRetryAsync(CancellationToken cancellationToken)
@@ -1605,6 +1930,9 @@ public sealed class UpdateEngine : IAsyncDisposable
     {
         public long ChannelId { get; } = channelId;
 
+        /// <summary>Automatic acknowledgment point of this channel's <c>pts</c> sequence.</summary>
+        public AutoAckSequence AutoAck { get; } = new() { Scope = UpdateScope.ChannelPts, ChannelId = channelId };
+
         public int Pts { get; set; }
 
         public int AckPts { get; set; }
@@ -1624,9 +1952,8 @@ public sealed class UpdateEngine : IAsyncDisposable
         public Queue<UpdateEvent> Buffer { get; } = new();
     }
 
-    private sealed class HandlerToken<TSub>(CancellationTokenSource stop,
-        TypedUpdateSubscription<TSub> subscription, Task pump) : IDisposable
-        where TSub : class
+    private sealed class HandlerToken(CancellationTokenSource stop,
+        UpdateSubscription subscription, Task pump) : IDisposable
     {
         private int _disposed;
 

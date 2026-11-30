@@ -23,6 +23,8 @@ internal static class RpcVectors
     private const long Salt = 0x0102030405060708;
     private const long ClockOffset = 17;
     private const long ServerSeconds = 1_700_000_000;
+    private const long LocalUtcSeconds = ServerSeconds - ClockOffset;
+    private const long ServerNowSeconds = ServerSeconds + ClockOffset;
     private const uint RpcResultId = 0xF35C6D01;
     private const uint RpcErrorId = 0x2144CA19;
     private const uint AckId = 0x62D6B459;
@@ -46,6 +48,14 @@ internal static class RpcVectors
         await DeadlineBeforeWriterIsNotSentAsync();
         await DeadlineAfterWriterIsUnknownAsync();
         await BadSaltReenvelopesAsync();
+        await ClockAheadRejectionRefreshesIdsAsync();
+        await ClockBehindRejectionRefreshesIdsAsync();
+        await OuterRejectionCarriesInnerIdAsync();
+        await OuterRejectionFailsClosedWhenInnerUnusableAsync();
+        await CancelQueuedOuterRetryKeepsLateResultAsync();
+        await UncorrelatedClockNotificationKeepsOrdinaryCheckAsync();
+        await ControlBacklogClosesLinkAsync();
+        await ControlPriorityOverNewCallsAsync();
         await NewSessionCreatedUpdatesAuthAsync();
         await MsgsStateRequestIsAnsweredAsync();
         await GzipResultIsDecodedAsync();
@@ -251,6 +261,246 @@ internal static class RpcVectors
 
         await harness.Link.DeliverAsync(ServerFrame(ServerId(0x05), 3, RpcResult(first.MessageId, Tl(0x05, 5))));
         Require(await call.WaitAsync(Guard) == 5, "The request did not complete after a salt re-envelope.");
+    }
+
+    private static async Task ClockAheadRejectionRefreshesIdsAsync()
+    {
+        Harness harness = Harness.Start(new HarnessSettings { ClockOffsetSeconds = ClockOffset + 3600 });
+        await using MtSession session = harness.Session;
+        Task<int> first = session.InvokeAsync("test.clock.first", 151, Tl(0x01, 1), ReadInt, TimeSpan.FromSeconds(60))
+            .AsTask();
+        Task<int> second = session.InvokeAsync("test.clock.second", 152, Tl(0x02, 2), ReadInt, TimeSpan.FromSeconds(60))
+            .AsTask();
+        Decoded ahead = Decode(await harness.Link.SentAtAsync(0));
+        Decoded other = Decode(await harness.Link.SentAtAsync(1));
+        Require((ahead.MessageId >> 32) > ServerNowSeconds + 30,
+            "The vector did not start with a clock ahead of the server.");
+
+        // The notification itself trails the ordinary -300s window: only the targeted correction
+        // may accept it, and it must still land on the call it names.
+        await harness.Link.DeliverAsync(ServerFrame(ServerId(0x03), 1, BadNotification(ahead.MessageId, 17)));
+        Decoded retry = await WaitForSentAsync(harness.Link,
+            frame => frame.InnerId != 0 && frame.InnerId != ahead.MessageId);
+        Require(retry.InnerSeqNo == ahead.SeqNo, "The clock correction reset the content-related seqno.");
+        Require(retry.MessageId > retry.InnerId, "The fresh container id is not above the refreshed inner id.");
+        Require((retry.InnerId >> 32) >= ServerNowSeconds - 300 && (retry.InnerId >> 32) <= ServerNowSeconds + 30,
+            "The refreshed request id is outside the accepted server window.");
+        Require(retry.Salt == Salt, "A clock correction changed the salt.");
+        Require(session.AuthState.ClockOffsetSeconds == ServerNowSeconds - LocalUtcSeconds,
+            "The clock was not corrected from the authenticated notification.");
+
+        // Another in-flight call keeps its own correlation and outcome.
+        await harness.Link.DeliverAsync(ServerFrame(ServerId(0x05), 3, RpcResult(other.MessageId, Tl(0x2A, 2))));
+        Require(await second.WaitAsync(Guard) == 2, "A clock correction changed the outcome of another request.");
+
+        await harness.Link.DeliverAsync(ServerFrame(ServerId(0x07), 5, RpcResult(retry.InnerId, Tl(0x2A, 1))));
+        Require(await first.WaitAsync(Guard) == 1, "The refreshed request did not settle through its new req_msg_id.");
+    }
+
+    private static async Task ClockBehindRejectionRefreshesIdsAsync()
+    {
+        Harness harness = Harness.Start(new HarnessSettings { ClockOffsetSeconds = ClockOffset - 3600 });
+        await using MtSession session = harness.Session;
+        Task<int> call = session.InvokeAsync("test.clock.behind", 153, Tl(0x01, 1), ReadInt, TimeSpan.FromSeconds(60))
+            .AsTask();
+        Decoded behind = Decode(await harness.Link.NextSentAsync());
+        Require((behind.MessageId >> 32) < ServerNowSeconds - 300,
+            "The vector did not start with a clock behind the server.");
+
+        // This notification is newer than the ordinary +30s window; the targeted correction accepts it.
+        await harness.Link.DeliverAsync(ServerFrame(ServerId(0x03), 1, BadNotification(behind.MessageId, 16)));
+        Decoded retry = await WaitForSentAsync(harness.Link,
+            frame => frame.InnerId != 0 && frame.InnerId != behind.MessageId);
+        Require(retry.InnerSeqNo == behind.SeqNo, "The clock correction reset the content-related seqno.");
+        Require(retry.MessageId > retry.InnerId, "The fresh container id is not above the refreshed inner id.");
+        Require((retry.InnerId >> 32) >= ServerNowSeconds - 300 && (retry.InnerId >> 32) <= ServerNowSeconds + 30,
+            "The refreshed request id is outside the accepted server window.");
+        Require(session.AuthState.ClockOffsetSeconds == ServerNowSeconds - LocalUtcSeconds,
+            "The clock was not corrected forward.");
+
+        await harness.Link.DeliverAsync(ServerFrame(ServerId(0x05), 3, RpcResult(retry.InnerId, Tl(0x2A, 3))));
+        Require(await call.WaitAsync(Guard) == 3, "The request did not settle after the forward clock correction.");
+    }
+
+    private static async Task OuterRejectionCarriesInnerIdAsync()
+    {
+        Harness harness = Harness.Start();
+        await using MtSession session = harness.Session;
+        Task<int> call = session.InvokeAsync("test.clock.outer", 154, Tl(0x01, 1), ReadInt, TimeSpan.FromSeconds(60))
+            .AsTask();
+        Decoded sent = Decode(await harness.Link.NextSentAsync());
+
+        // A salt rejection forces the request into a container without moving the clock.
+        long newSalt = 0x0A0B0C0D0E0F1011;
+        await harness.Link.DeliverAsync(ServerFrame(ServerId(0x03), 1, BadSalt(sent.MessageId, 48, newSalt)));
+        Decoded container = await WaitForContainerAsync(harness.Link, sent.MessageId);
+        Require(container.MessageId > container.InnerId,
+            "The salt re-envelope did not put the container above the inner id.");
+
+        // The notification names the container, not the message: the inner id is still usable and
+        // is carried into a fresh container instead of being replaced.
+        await harness.Link.DeliverAsync(ServerFrame(ServerId(0x05), 3, BadNotification(container.MessageId, 17)));
+        Decoded carried = await WaitForSentAsync(harness.Link,
+            frame => frame.InnerId == sent.MessageId && frame.MessageId > container.MessageId);
+        Require(carried.InnerId == sent.MessageId, "A rejected container discarded a usable inner message id.");
+        Require(carried.InnerSeqNo == sent.SeqNo, "Carrying the inner id changed its seqno.");
+        Require(carried.Salt == newSalt, "The carried envelope did not keep the corrected salt.");
+        Require((carried.MessageId >> 32) <= ServerNowSeconds + 30,
+            "The fresh container id is outside the accepted window.");
+
+        await harness.Link.DeliverAsync(ServerFrame(ServerId(0x07), 5, RpcResult(sent.MessageId, Tl(0x2A, 4))));
+        Require(await call.WaitAsync(Guard) == 4, "The carried request did not settle.");
+    }
+
+    private static async Task CancelQueuedOuterRetryKeepsLateResultAsync()
+    {
+        Harness harness = Harness.Start(new HarnessSettings { OutboundCapacity = 1 });
+        await using MtSession session = harness.Session;
+        using var cancel = new CancellationTokenSource();
+        Task<int> call = session.InvokeAsync("test.clock.cancel", 156, Tl(0x01, 1), ReadInt,
+            TimeSpan.FromSeconds(60), cancel.Token).AsTask();
+        Decoded sent = Decode(await harness.Link.NextSentAsync());
+        await harness.Link.DeliverAsync(ServerFrame(ServerId(0x03), 1,
+            BadSalt(sent.MessageId, 48, 0x0A0B0C0D0E0F1011)));
+        Decoded container = await WaitForContainerAsync(harness.Link, sent.MessageId);
+
+        // Stop the writer on a new link, after the request already reached the old one.
+        using var second = new ScriptedLink { HoldWrites = true };
+        await session.AttachLinkAsync(second);
+        await second.WaitForWriteStartAsync();
+        await second.DeliverAsync(ServerFrame(ServerId(0x05), 3, BadNotification(container.MessageId, 17)));
+        await WaitForAsync(() => session.QueuedCountForTest == 1);
+        await cancel.CancelAsync();
+        try
+        {
+            await call.WaitAsync(Guard);
+            throw new Exception("Cancellation did not stop the request's wait.");
+        }
+        catch (OperationCanceledException error) when (error is not RpcNotSentException)
+        {
+            // Rejecting a container does not prove the application request never ran.
+        }
+
+        await second.DeliverAsync(ServerFrame(ServerId(0x07), 5, RpcResult(sent.MessageId, Tl(0x2A, 4))));
+        await harness.WaitForResultsAsync(1);
+        Require(harness.Results().Single() is { Late: true, Value: 4 },
+            "Canceling a queued container retry discarded the original request's late result.");
+    }
+
+    private static async Task OuterRejectionFailsClosedWhenInnerUnusableAsync()
+    {
+        Harness harness = Harness.Start(new HarnessSettings { ClockOffsetSeconds = ClockOffset + 3600 });
+        await using MtSession session = harness.Session;
+        Task<int> call = session.InvokeAsync("test.clock.container", 155, Tl(0x01, 1), ReadInt, TimeSpan.FromSeconds(60))
+            .AsTask();
+        Decoded sent = Decode(await harness.Link.NextSentAsync());
+        Require((sent.MessageId >> 32) > ServerNowSeconds + 30,
+            "The vector did not start with a clock ahead of the server.");
+
+        // The container is built while the session clock is still wrong, so both the inner and the
+        // outer id are above the window. The salt notification is delivered on that same clock so
+        // the vector isolates the container state from the correction itself.
+        long localSaltNotification = ((ServerSeconds + 3600) << 32) | 0x03;
+        await harness.Link.DeliverAsync(ServerFrame(localSaltNotification, 1,
+            BadSalt(sent.MessageId, 48, 0x0A0B0C0D0E0F1011)));
+        Decoded container = await WaitForContainerAsync(harness.Link, sent.MessageId);
+        Require((container.MessageId >> 32) > ServerNowSeconds + 30,
+            "The container was not built on the wrong clock.");
+
+        // After the correction the old inner id lies above the accepted upper bound, but the
+        // authenticated rejection names only the container: the inner may already have run while
+        // the old link carried it, so no fresh inner id may be invented for it.
+        int sentBefore = harness.Link.SentCount;
+        await harness.Link.DeliverAsync(ServerFrame(ServerId(0x05), 3, BadNotification(container.MessageId, 17)));
+        try
+        {
+            await call.WaitAsync(Guard);
+        }
+        catch (RpcOutcomeUnknownException error)
+        {
+            Require(error.OperationId == 155 && error.Method == "test.clock.container",
+                "The unknown outcome lost its correlation.");
+            Require(session.AuthState.ClockOffsetSeconds == ServerNowSeconds - LocalUtcSeconds,
+                "The clock was not corrected from the authenticated notification.");
+
+            // Only service frames (the ACK for the notification) may follow; the rejected request
+            // must not reappear under a new inner id.
+            await WaitForAsync(() => harness.Link.SentCount > sentBefore);
+            for (int index = sentBefore; index < harness.Link.SentCount; index++)
+            {
+                Decoded frame = Decode(await harness.Link.SentAtAsync(index));
+                Require(frame.InnerId != sent.MessageId,
+                    "A rejected container was resent with an invented inner id.");
+            }
+
+            return;
+        }
+
+        throw new Exception("An unusable inner id after a container rejection was replaced instead of failing closed.");
+    }
+
+    private static async Task UncorrelatedClockNotificationKeepsOrdinaryCheckAsync()
+    {
+        Harness harness = Harness.Start(new HarnessSettings { ClockOffsetSeconds = ClockOffset + 3600 });
+        await using MtSession session = harness.Session;
+        long offset = session.AuthState.ClockOffsetSeconds;
+
+        // A notification about a message this session never sent is not a targeted correction:
+        // the ordinary server-time window still applies, and this frame is outside it.
+        await harness.Link.DeliverAsync(ServerFrame(ServerId(0x03), 1, BadNotification(0x1122334455667788, 17)));
+        await WaitForAsync(() => !session.IsConnected);
+        Require(session.AuthState.ClockOffsetSeconds == offset,
+            "An uncorrelated notification moved the clock.");
+    }
+
+    private static async Task ControlBacklogClosesLinkAsync()
+    {
+        Harness harness = Harness.Start(new HarnessSettings { OutboundCapacity = 1, HoldWrites = true });
+        await using MtSession session = harness.Session;
+        _ = session.InvokeAsync("test.blocker", 161, Tl(0x01, 1), ReadInt, TimeSpan.FromSeconds(60)).AsTask();
+        await harness.Link.WaitForWriteStartAsync();
+
+        // Every content-related frame needs an ACK; the stalled writer cannot take them, so the
+        // bounded control reserve fills and the link must close instead of losing service traffic.
+        for (int index = 0; index < MtSession.MaxPendingControl + 8 && session.IsConnected; index++)
+        {
+            long messageId = ServerId(0x03 + 2L * index);
+            await harness.Link.DeliverAsync(ServerFrame(messageId, 1, ServiceAck([messageId])));
+        }
+
+        await WaitForAsync(() => !session.IsConnected);
+        Require(session.PendingControlCountForTest == 0, "A closed link kept buffered service frames.");
+    }
+
+    private static async Task ControlPriorityOverNewCallsAsync()
+    {
+        Harness harness = Harness.Start(new HarnessSettings { OutboundCapacity = 1, HoldWrites = true });
+        await using MtSession session = harness.Session;
+        _ = session.InvokeAsync("test.blocker", 171, Tl(0x01, 1), ReadInt, TimeSpan.FromSeconds(60)).AsTask();
+        await harness.Link.WaitForWriteStartAsync();
+
+        long firstId = ServerId(0x03);
+        long secondId = ServerId(0x05);
+        await harness.Link.DeliverAsync(ServerFrame(firstId, 1, ServiceAck([firstId])));
+        await harness.Link.DeliverAsync(ServerFrame(secondId, 1, ServiceAck([secondId])));
+        await WaitForAsync(() => session.PendingControlCountForTest == 1);
+
+        byte[] query = Tl(0x0C, 12);
+        Task<int> call = session.InvokeAsync("test.after.controls", 172, query, ReadInt, TimeSpan.FromSeconds(60))
+            .AsTask();
+        await WaitForAsync(() => session.QueuedCountForTest == 1);
+
+        harness.Link.ReleaseWrites();
+
+        Decoded firstAck = Decode(await harness.Link.SentAtAsync(1));
+        Require(BinaryPrimitives.ReadUInt32LittleEndian(firstAck.Body) == AckId, "The first ACK was not written.");
+        Decoded bufferedAck = Decode(await harness.Link.SentAtAsync(2));
+        Require(BinaryPrimitives.ReadUInt32LittleEndian(bufferedAck.Body) == AckId,
+            "A new request overtook a buffered ACK.");
+        Decoded application = Decode(await harness.Link.SentAtAsync(3));
+        Require(application.OuterBody.AsSpan().SequenceEqual(query),
+            "The request was not written after the buffered service frame.");
+        Require(!call.IsCompleted, "The control-priority vector completed a request that was never answered.");
     }
 
     private static async Task NewSessionCreatedUpdatesAuthAsync()
@@ -500,7 +750,7 @@ internal static class RpcVectors
     // ---------------------------------------------------------------- helpers
 
     /// <summary>A server message id on the fixed server clock with the given low bits.</summary>
-    private static long ServerId(long lowBits) => ((ServerSeconds + ClockOffset) << 32) | lowBits;
+    private static long ServerId(long lowBits) => (ServerNowSeconds << 32) | lowBits;
 
     private static int ReadInt(ReadOnlySpan<byte> body)
     {
@@ -745,6 +995,26 @@ internal static class RpcVectors
         throw new Exception("No container carrying the expected message was sent.");
     }
 
+    private static async Task<Decoded> WaitForSentAsync(ScriptedLink link, Func<Decoded, bool> predicate)
+    {
+        DateTime deadline = DateTime.UtcNow + Guard;
+        int scanned = 0;
+        while (DateTime.UtcNow < deadline)
+        {
+            int count = link.SentCount;
+            for (; scanned < count; scanned++)
+            {
+                Decoded decoded = Decode(await link.SentAtAsync(scanned));
+                if (predicate(decoded))
+                    return decoded;
+            }
+
+            await Task.Delay(5);
+        }
+
+        throw new Exception("No sent frame matched the expected clock-correction envelope.");
+    }
+
     private static async Task<Decoded> WaitForSentBodyAsync(ScriptedLink link, byte[] body)
     {
         DateTime deadline = DateTime.UtcNow + Guard;
@@ -793,6 +1063,9 @@ internal static class RpcVectors
         internal int OutboundCapacity { get; init; } = 256;
 
         internal bool HoldWrites { get; init; }
+
+        /// <summary>Initial server-minus-local clock offset; a large deviation drives codes 16 and 17.</summary>
+        internal long ClockOffsetSeconds { get; init; } = ClockOffset;
     }
 
     /// <summary>Session, scripted link, manual clock and a thread-safe capture of handler callbacks.</summary>
@@ -821,7 +1094,7 @@ internal static class RpcVectors
             var clock = new ManualClock();
             var link = new ScriptedLink { HoldWrites = settings.HoldWrites };
             var harness = new Harness(clock, link);
-            DcAuthContext auth = DcAuthContext.Restore(AuthKey, Salt, ClockOffset);
+            DcAuthContext auth = DcAuthContext.Restore(AuthKey, Salt, settings.ClockOffsetSeconds);
             var options = new MtSessionOptions(auth, TransportRoute.Direct(new IPEndPoint(IPAddress.Loopback, 443)))
             {
                 TimeProvider = clock,
@@ -901,6 +1174,7 @@ internal static class RpcVectors
         private readonly Queue<byte[]> _pending = new();
         private readonly object _sync = new();
         private readonly TaskCompletionSource _writeStarted = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private readonly TaskCompletionSource _writeGate = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
         internal int SentCount
         {
@@ -917,7 +1191,7 @@ internal static class RpcVectors
         {
             _writeStarted.TrySetResult();
             if (HoldWrites)
-                await Task.Delay(Timeout.Infinite, cancellationToken);
+                await _writeGate.Task.WaitAsync(cancellationToken);
             lock (_sync)
                 _frames.Add(new ScriptedFrame(payload.ToArray()));
             _sent.Release();
@@ -931,6 +1205,8 @@ internal static class RpcVectors
         }
 
         internal Task WaitForWriteStartAsync() => _writeStarted.Task.WaitAsync(Guard);
+
+        internal void ReleaseWrites() => _writeGate.TrySetResult();
 
         internal async Task<ScriptedFrame> NextSentAsync()
         {
@@ -975,7 +1251,7 @@ internal static class RpcVectors
     /// <summary>Manual clock: fixed timestamp frequency, scripted UTC time and inert timers.</summary>
     private sealed class ManualClock : TimeProvider
     {
-        private DateTimeOffset _utc = DateTimeOffset.FromUnixTimeSeconds(ServerSeconds - ClockOffset);
+        private DateTimeOffset _utc = DateTimeOffset.FromUnixTimeSeconds(LocalUtcSeconds);
         private long _timestamp;
 
         public override long TimestampFrequency => TimeSpan.TicksPerSecond;

@@ -12,6 +12,9 @@ namespace GrapeTD.Client;
 /// <summary>A strict typed RPC client for a single account. It does not retry an indeterminate operation.</summary>
 public sealed partial class RawAccountClient : IAsyncDisposable
 {
+    private const int AccountFrameBytes = 1 << 20;
+    private const int InFlightFrameBytes = 2 << 20;
+
     private readonly TelegramClientOptions _options;
     private readonly ApiConnectionInit _init;
     private readonly DcDirectory _directory;
@@ -152,7 +155,7 @@ public sealed partial class RawAccountClient : IAsyncDisposable
     private static byte[] EncodeMethod(IApiMethod method)
     {
         int size = method.Size();
-        if (size is < 4 or > (1 << 20) - 88 || (size & 3) != 0)
+        if (size is < 4 or > AccountFrameBytes - 88 || (size & 3) != 0)
             throw new ArgumentException("The encoded RPC request is outside the configured frame budget.", nameof(method));
         var body = GC.AllocateUninitializedArray<byte>(size);
         try
@@ -273,8 +276,7 @@ public sealed partial class RawAccountClient : IAsyncDisposable
         var route = _options.RouteFactory?.Invoke(endpoint) ?? TransportRoute.Direct(endpoint);
         if (!route.Destination.Equals(endpoint))
             throw new ArgumentException("The Telegram transport route targets a different endpoint.");
-        const int limit = 1 << 20;
-        var link = await TransportLink.ConnectAsync(route, limit, 2 * limit, stop.Token).ConfigureAwait(false);
+        var (link, frameBytes) = await ConnectSessionLinkAsync(route, key.Role, stop.Token).ConfigureAwait(false);
         MtSession? session = null;
         try
         {
@@ -307,17 +309,18 @@ public sealed partial class RawAccountClient : IAsyncDisposable
             try
             {
                 // Only the ordinary session stores keys, refreshes configuration and feeds updates.
-                var options = key.Role == DcRole.Ordinary
-                    ? new MtSessionOptions(auth, route)
-                    {
-                        TimeProvider = _options.TimeProvider,
-                        IncomingMessageHandler = message => OnIncoming(dc, message),
-                        ResultHandler = message => ObserveResult(dc, message),
-                        GapHandler = gap => OnSessionGap(dc, gap),
-                    }
-                    : new MtSessionOptions(auth, route) { TimeProvider = _options.TimeProvider };
+                bool ordinary = key.Role == DcRole.Ordinary;
+                var options = new MtSessionOptions(auth, route)
+                {
+                    TimeProvider = _options.TimeProvider,
+                    MaxFrameBytes = frameBytes,
+                    MaxInFlightBytes = InFlightFrameBytes,
+                    IncomingMessageHandler = ordinary ? message => OnIncoming(dc, message) : null,
+                    ResultHandler = ordinary ? message => ObserveResult(dc, message) : null,
+                    GapHandler = ordinary ? gap => OnSessionGap(dc, gap) : null,
+                };
                 session = MtSession.Attach(options, link);
-                if (key.Role == DcRole.Ordinary)
+                if (ordinary)
                 {
                     RememberDc(dc, auth, session);
                     byte[] query = ApiRpc.WriteInitialQuery<HelpGetConfig, Config>(new HelpGetConfig(), _init);
@@ -326,7 +329,7 @@ public sealed partial class RawAccountClient : IAsyncDisposable
                     _directory.Apply(config, _options.TestMode, _options.PreferIpv6);
                 }
                 if (!cdn)
-                    MonitorLink(dc, session, signalUpdates: key.Role == DcRole.Ordinary);
+                    MonitorLink(dc, session, signalUpdates: ordinary);
                 return session;
             }
             finally
@@ -342,5 +345,16 @@ public sealed partial class RawAccountClient : IAsyncDisposable
                 await session.DisposeAsync().ConfigureAwait(false);
             throw;
         }
+    }
+
+    internal static async ValueTask<(TransportLink Link, int FrameBytes)> ConnectSessionLinkAsync(
+        TransportRoute route, DcRole role, CancellationToken cancellationToken)
+    {
+        // A full 1 MiB file chunk plus its TL and MTProto headers needs the next pool size class.
+        // Only media/CDN links accept that class; one such frame consumes the existing receive budget.
+        int frameBytes = role == DcRole.Ordinary ? AccountFrameBytes : InFlightFrameBytes;
+        var link = await TransportLink.ConnectAsync(route, frameBytes, InFlightFrameBytes, cancellationToken)
+            .ConfigureAwait(false);
+        return (link, frameBytes);
     }
 }

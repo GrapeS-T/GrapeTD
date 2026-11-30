@@ -161,6 +161,9 @@ internal sealed class PendingCall
 
     internal CallPhase Phase { get; set; }
 
+    /// <summary>At least one envelope reached the writer; a queued retry does not undo that handoff.</summary>
+    internal bool WasHandedToWriter { get; set; }
+
     /// <summary>True once the caller's wait was completed, whatever the outcome.</summary>
     internal bool WaitEnded { get; set; }
 
@@ -173,6 +176,9 @@ internal sealed class PendingCall
 
     /// <summary>The next envelope must be a fresh container above the inner message.</summary>
     internal bool ForceContainer { get; set; }
+
+    /// <summary>A container id reserved by a clock correction so it provably sits above the inner id.</summary>
+    internal long NextOuterMessageId { get; set; }
 
     internal int CancelRequested;
 

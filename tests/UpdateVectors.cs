@@ -42,6 +42,12 @@ internal static class UpdateVectors
         await PreStartUpdatesWaitForBaselineAsync();
         await FailedFirstStartKeepsBufferedUpdatesAsync();
         await CheckpointRecordsChannelGapAsync();
+        await HandlerSuccessAdvancesCheckpointAsync();
+        await HandlerFailureDoesNotConfirmAsync();
+        await ManualDeliveryIsNotAutoConfirmedAsync();
+        await DifferenceCursorlessPayloadsDoNotConfirmAsync();
+        await ChannelTooLongWithoutApplierRequiresResetAsync();
+        await RestartBrokenChannelRetriesResolverOnceAsync();
         CheckPeerStoreMinAndBounds();
     }
 
@@ -661,6 +667,230 @@ internal static class UpdateVectors
         Require(restored.State.ChannelPts[6] == 9, "The restored channel must reconcile once its hash is known.");
     }
 
+    private static async Task HandlerSuccessAdvancesCheckpointAsync()
+    {
+        var backend = new FakeBackend { State = new GlobalCursors(0, 0, 0, 0) };
+        await using var engine = new UpdateEngine(FastOptions, backend);
+        engine.Restore(null);
+        await engine.StartAsync();
+
+        // The cursor-less marker travels behind the sequenced event on the same handler queue, so
+        // observing it proves pts 1 was processed. It contributes no ticket of its own.
+        var firstSettled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        int seen = 0;
+        using var handler = engine.On<TypedPayload>(_ =>
+        {
+            if (Interlocked.Increment(ref seen) == 2)
+                firstSettled.TrySetResult();
+            return ValueTask.CompletedTask;
+        });
+
+        await engine.AcceptAsync(Envelope(UpdateEventOf(new TypedPayload(1), UpdateCursor.GlobalPts(1, 1))));
+        await engine.AcceptAsync(Envelope(UpdateEventOf(new TypedPayload(0), UpdateCursor.None)));
+        await firstSettled.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        Require(engine.CaptureCheckpoint().Global.Pts == 1,
+            "A successful handler must advance the confirmed checkpoint.");
+
+        // A payload type the handler does not accept is filtered out, not processed.
+        await engine.AcceptAsync(Envelope(UpdateEventOf(new OtherPayload(), UpdateCursor.GlobalPts(2, 1))));
+        await engine.AcceptAsync(Envelope(UpdateEventOf(new TypedPayload(3), UpdateCursor.GlobalPts(3, 1))));
+        await engine.AcceptAsync(Envelope(UpdateEventOf(new TypedPayload(4), UpdateCursor.GlobalPts(4, 1))));
+        using (var drain = new CancellationTokenSource(TimeSpan.FromSeconds(5)))
+            await engine.WhenSettledAsync(drain.Token);
+        Require(engine.CaptureCheckpoint().Global.Pts == 1,
+            "A filtered event must stop the automatic point instead of being confirmed.");
+
+        // The application's explicit acknowledgment is what passes the filtered event.
+        engine.Acknowledge(UpdateCursor.GlobalPts(4, 1));
+        Require(engine.CaptureCheckpoint().Global.Pts == 4,
+            "An explicit acknowledgment must resume automatic advancement.");
+    }
+
+    private static async Task HandlerFailureDoesNotConfirmAsync()
+    {
+        var backend = new FakeBackend { State = new GlobalCursors(0, 0, 0, 0) };
+        await using var engine = new UpdateEngine(FastOptions, backend);
+        var failure = new TaskCompletionSource<UpdateEngineNotice>(TaskCreationOptions.RunContinuationsAsynchronously);
+        engine.Notice += notice =>
+        {
+            if (notice.Kind == UpdateNoticeKind.HandlerFailed)
+                failure.TrySetResult(notice);
+        };
+        engine.Restore(null);
+        await engine.StartAsync();
+
+        var thirdStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        int seen = 0;
+        using var handler = engine.On<TypedPayload>(_ =>
+        {
+            if (Interlocked.Increment(ref seen) == 1)
+                throw new InvalidOperationException("handler failed");
+            if (seen == 3)
+                thirdStarted.SetResult();
+            return ValueTask.CompletedTask;
+        });
+
+        await engine.AcceptAsync(Envelope(UpdateEventOf(new TypedPayload(1), UpdateCursor.GlobalPts(1, 1))));
+        var notice = await failure.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        Require(notice.Payload is InvalidOperationException,
+            "The default typed handler must report its error instead of swallowing it.");
+        Require(engine.CaptureCheckpoint().Global.Pts == 0,
+            "A failed handler must not confirm its event.");
+
+        await engine.AcceptAsync(Envelope(UpdateEventOf(new TypedPayload(2), UpdateCursor.GlobalPts(2, 1))));
+        await engine.AcceptAsync(Envelope(UpdateEventOf(new TypedPayload(3), UpdateCursor.GlobalPts(3, 1))));
+        await thirdStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        Require(engine.CaptureCheckpoint().Global.Pts == 0,
+            "A later success must not jump the failed delivery.");
+
+        engine.Acknowledge(UpdateCursor.GlobalPts(3, 1));
+        Require(engine.CaptureCheckpoint().Global.Pts == 3,
+            "Only the application's explicit acknowledgment may pass a failed delivery.");
+    }
+
+    private static async Task ManualDeliveryIsNotAutoConfirmedAsync()
+    {
+        var backend = new FakeBackend { State = new GlobalCursors(0, 0, 0, 0) };
+        await using var engine = new UpdateEngine(FastOptions, backend);
+        engine.Restore(null);
+        await engine.StartAsync();
+
+        var manual = engine.Subscribe();
+        var secondStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        int seen = 0;
+        using var handler = engine.On<TypedPayload>(_ =>
+        {
+            if (Interlocked.Increment(ref seen) == 2)
+                secondStarted.SetResult();
+            return ValueTask.CompletedTask;
+        });
+
+        await engine.AcceptAsync(Envelope(UpdateEventOf(new TypedPayload(1), UpdateCursor.GlobalPts(1, 1))));
+        var delivered = await manual.ReadAsync();
+        Require(delivered.Cursor == UpdateCursor.GlobalPts(1, 1),
+            "The manual subscription must still receive the sequenced event.");
+        await manual.DisposeAsync();
+
+        // The second delivery starts only after the first handler settled.
+        await engine.AcceptAsync(Envelope(UpdateEventOf(new TypedPayload(2), UpdateCursor.GlobalPts(2, 1))));
+        await secondStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        Require(engine.CaptureCheckpoint().Global.Pts == 0,
+            "A manual subscription owns the event: neither the handler nor dropping the manual queue may confirm it.");
+
+        engine.Acknowledge(delivered);
+        Require(engine.CaptureCheckpoint().Global.Pts == 1,
+            "Acknowledging the manually delivered event must move the checkpoint.");
+    }
+
+    private static async Task DifferenceCursorlessPayloadsDoNotConfirmAsync()
+    {
+        var backend = new FakeBackend { State = new GlobalCursors(0, 0, 0, 0) };
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        backend.Difference = _ => new GlobalDifferenceResult
+        {
+            Kind = GlobalDifferenceKind.Final,
+            Envelope = Envelope(UpdateEventOf("difference-message", UpdateCursor.None)),
+            NextCursors = new GlobalCursors(5, 0, 0, 0),
+        };
+
+        await using var engine = new UpdateEngine(FastOptions, backend);
+        engine.Restore(new UpdateCheckpoint { Global = new GlobalCursors(0, 0, 0, 0) });
+        using var handler = engine.On<string>(async _ =>
+        {
+            started.SetResult();
+            await release.Task.ConfigureAwait(false);
+        });
+        await engine.StartAsync();
+        await started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+        Require(engine.State.Global.Pts == 5, "The authoritative difference point must move the engine.");
+        Require(engine.CaptureCheckpoint().Global.Pts == 0,
+            "A difference wrapping cursor-less messages must not auto-cover the checkpoint.");
+        release.SetResult();
+
+        // A later live event must not jump the difference's cursor-less payload either.
+        var liveStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var live = engine.On<TypedPayload>(_ =>
+        {
+            liveStarted.TrySetResult();
+            return ValueTask.CompletedTask;
+        });
+        await engine.AcceptAsync(Envelope(UpdateEventOf(new TypedPayload(1), UpdateCursor.GlobalPts(6, 1))));
+        await liveStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        Require(engine.CaptureCheckpoint().Global.Pts == 0,
+            "A hole left by the difference must not be crossed automatically.");
+    }
+
+    private static async Task ChannelTooLongWithoutApplierRequiresResetAsync()
+    {
+        var backend = new FakeBackend { State = new GlobalCursors(0, 0, 0, 0) };
+        backend.Difference = _ => new GlobalDifferenceResult { Kind = GlobalDifferenceKind.Empty };
+        backend.ChannelDifference = (channelId, _) => new ChannelDifferenceResult
+        {
+            Kind = ChannelDifferenceKind.TooLong,
+            DialogPts = 42,
+        };
+
+        var notices = new List<UpdateEngineNotice>();
+        await using var engine = new UpdateEngine(FastOptions, backend);
+        engine.Notice += notices.Add;
+        engine.Restore(new UpdateCheckpoint
+        {
+            Global = new GlobalCursors(0, 0, 0, 0),
+            ChannelPts = new Dictionary<long, int> { [7] = 10 },
+        });
+        await engine.StartAsync();
+
+        Require(engine.State.ChannelsRequiringReset.Contains(7),
+            "A too-long channel without an applier must require a reset.");
+        Require(notices.Any(n => n.Kind == UpdateNoticeKind.ChannelResetRequired && n.ChannelId == 7),
+            "The required reset must be reported.");
+        Require(!notices.Any(n => n.Kind == UpdateNoticeKind.HistoryWindowReplaced),
+            "No history window was replaced, so success must not be claimed.");
+        Require(!notices.Any(n => n.Kind == UpdateNoticeKind.GapRecovered && n.ChannelId == 7),
+            "A channel without an applier did not recover.");
+
+        var checkpoint = engine.CaptureCheckpoint();
+        Require(checkpoint.ChannelPts[7] == 10, "The checkpoint must not move without an applied window.");
+        Require(checkpoint.ChannelsRequiringReset.Contains(7),
+            "The checkpoint must keep the reset reason for the next run.");
+    }
+
+    private static async Task RestartBrokenChannelRetriesResolverOnceAsync()
+    {
+        var backend = new FakeBackend { State = new GlobalCursors(0, 0, 0, 0) };
+        backend.Difference = _ => new GlobalDifferenceResult { Kind = GlobalDifferenceKind.Empty };
+        backend.ChannelDifference = (channelId, _) =>
+            throw new PeerResolutionRequiredException(channelId, "cold cache");
+
+        var notices = new List<UpdateEngineNotice>();
+        var peers = new PeerStore(null, "authorization");
+        await using var engine = new UpdateEngine(FastOptions, backend, peers);
+        engine.Notice += notices.Add;
+        engine.Restore(new UpdateCheckpoint
+        {
+            Global = new GlobalCursors(0, 0, 0, 0),
+            ChannelPts = new Dictionary<long, int> { [8] = 4, [9] = 3 },
+            BrokenChannels = new HashSet<long> { 8 },
+            ChannelsRequiringReset = new HashSet<long> { 9 },
+        });
+        await engine.StartAsync();
+
+        Require(backend.ChannelDifferenceCalls == 1,
+            "A broken channel must run the ordinary resolver exactly once after a restart.");
+        Require(engine.State.BrokenChannels.Contains(8),
+            "A channel the resolver really cannot resolve must stay broken.");
+        Require(notices.Count(n => n.Kind == UpdateNoticeKind.PeerResolutionRequired && n.ChannelId == 8) == 1,
+            "Only the genuinely unresolvable channel may be reported.");
+        Require(engine.CaptureCheckpoint().ChannelPts[8] == 4,
+            "A broken channel must keep its checkpoint.");
+        Require(engine.State.ChannelsRequiringReset.Contains(9),
+            "A channel awaiting reset must survive the restart.");
+        Require(!engine.State.ChannelsInGap.Contains(9),
+            "A channel awaiting reset must not be retried as an ordinary gap.");
+    }
+
     private static void CheckPeerStoreMinAndBounds()
     {
         var store = new PeerStore(new PeerStoreOptions { MaxEntries = 2, MaxMessageContexts = 2 }, "authorization");
@@ -763,6 +993,8 @@ internal static class UpdateVectors
 
         public int DifferenceCalls { get; private set; }
 
+        public int ChannelDifferenceCalls { get; private set; }
+
         public ValueTask<GlobalCursors> GetStateAsync(CancellationToken cancellationToken)
         {
             StateCalls++;
@@ -779,8 +1011,11 @@ internal static class UpdateVectors
         }
 
         public ValueTask<ChannelDifferenceResult> GetChannelDifferenceAsync(long channelId, int pts, int limit,
-            CancellationToken cancellationToken) =>
-            ValueTask.FromResult(ChannelDifference(channelId, pts));
+            CancellationToken cancellationToken)
+        {
+            ChannelDifferenceCalls++;
+            return ValueTask.FromResult(ChannelDifference(channelId, pts));
+        }
 
         public ValueTask<int?> GetChannelDialogPtsAsync(long channelId, CancellationToken cancellationToken) =>
             ValueTask.FromResult(DialogPts(channelId));

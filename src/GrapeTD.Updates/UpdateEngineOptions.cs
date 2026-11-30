@@ -30,7 +30,11 @@ public sealed class UpdateEngineOptions
     /// <summary>Skip a channel whose difference cannot be applied, instead of blocking it forever.</summary>
     public bool AllowChannelResetOnTooLong { get; init; } = true;
 
-    /// <summary>Applies a replacement window before catch-up. A failure leaves the channel requiring reset.</summary>
+    /// <summary>
+    /// Applies a replacement window before catch-up. A failure leaves the channel requiring reset.
+    /// Without this consumer the engine cannot install the window, so a <c>channelDifferenceTooLong</c>
+    /// marks the channel <see cref="UpdateNoticeKind.ChannelResetRequired"/> instead of claiming a reset.
+    /// </summary>
     public Func<ChannelHistoryWindow, CancellationToken, ValueTask>? ApplyChannelHistoryWindowAsync { get; init; }
 
     /// <summary>Pause before retrying a transient backend failure.</summary>

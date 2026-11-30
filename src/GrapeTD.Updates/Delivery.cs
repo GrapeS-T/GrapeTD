@@ -46,6 +46,68 @@ public sealed class DeliveredUpdate
 
     /// <summary>Coalescing key carried from <see cref="UpdateEvent"/>; zero disables coalescing.</summary>
     internal long CoalesceKey { get; init; }
+
+    /// <summary>
+    /// Automatic checkpoint contribution of this delivery. Present for a sequenced update and for
+    /// a cursor-less payload inside a difference, which gates that difference's point; it is
+    /// settled when every matching <c>On&lt;T&gt;</c> handler finishes or the delivery is dropped,
+    /// so an automatic path never acknowledges unprocessed work.
+    /// </summary>
+    internal AutoAckTicket? Ticket { get; init; }
+}
+
+/// <summary>
+/// One sequenced event published to <see cref="UpdateSubscription.AutoAck"/> handlers. The event's
+/// contribution reaches the checkpoint only after every matching handler settled it, and any
+/// failure or drop blocks the sequence until the application acknowledges explicitly.
+/// </summary>
+internal sealed class AutoAckTicket
+{
+    public AutoAckTicket(AutoAckSequence sequence, UpdateCursor cursor)
+    {
+        Sequence = sequence;
+        Cursor = cursor;
+        Generation = sequence.Generation;
+    }
+
+    public AutoAckSequence Sequence { get; }
+
+    public UpdateCursor Cursor { get; }
+
+    public long Generation { get; }
+
+    /// <summary>Matching handler deliveries that have not settled yet.</summary>
+    public int Remaining { get; set; }
+}
+
+/// <summary>Automatic acknowledgment point of one sequence, owned by the engine under its gate.</summary>
+internal sealed class AutoAckSequence
+{
+    /// <summary>Sequence this point belongs to.</summary>
+    public UpdateScope Scope { get; init; }
+
+    /// <summary>Channel id for <see cref="UpdateScope.ChannelPts"/>.</summary>
+    public long ChannelId { get; init; }
+
+    /// <summary>Highest value covered by delivery or by an authoritative difference point.</summary>
+    public long Covered { get; set; }
+
+    /// <summary>Deliveries whose handlers have not settled yet.</summary>
+    public int Pending { get; set; }
+
+    /// <summary>A delivery failed, was dropped or was never claimed; only an explicit ack clears it.</summary>
+    public bool Blocked { get; set; }
+
+    /// <summary>Bumped whenever the sequence is re-based, which invalidates outstanding tickets.</summary>
+    public long Generation { get; set; }
+
+    public void Rebase(long covered)
+    {
+        Covered = covered;
+        Pending = 0;
+        Blocked = false;
+        ++Generation;
+    }
 }
 
 public readonly record struct DeliveredUpdate<T>(T Payload, UpdateCursor Cursor, int CoalescedCount)
@@ -76,13 +138,16 @@ public sealed class UpdateSubscription : IAsyncDisposable
     private readonly bool _includeLive;
     private readonly bool _includeLatencyCritical;
     private readonly Type? _filter;
+    private readonly bool _autoAck;
     private readonly Action<UpdateSubscription>? _onRemoved;
+    private readonly Action<AutoAckTicket>? _onTicketDropped;
     private TaskCompletionSource<bool> _signal = NewSignal();
     private UpdateSubscriptionState _state = UpdateSubscriptionState.Active;
     private bool _liveEventsLost;
     private bool _completed;
 
-    internal UpdateSubscription(UpdateSubscriptionOptions? options, Type? filter, Action<UpdateSubscription>? onRemoved)
+    internal UpdateSubscription(UpdateSubscriptionOptions? options, Type? filter, bool autoAck,
+        Action<UpdateSubscription>? onRemoved, Action<AutoAckTicket>? onTicketDropped)
     {
         options ??= new UpdateSubscriptionOptions();
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(options.Capacity);
@@ -92,10 +157,18 @@ public sealed class UpdateSubscription : IAsyncDisposable
         _includeLive = options.IncludeLive;
         _includeLatencyCritical = options.IncludeLatencyCritical;
         _filter = filter;
+        _autoAck = autoAck;
         _onRemoved = onRemoved;
+        _onTicketDropped = onTicketDropped;
     }
 
     internal Type? Filter => _filter;
+
+    /// <summary>True for a subscription owned by an <c>On&lt;T&gt;</c> handler, which settles tickets.</summary>
+    internal bool AutoAck => _autoAck;
+
+    /// <summary>True when this subscription's payload filter accepts <paramref name="payload"/>.</summary>
+    internal bool Matches(object payload) => _filter is null || _filter.IsInstanceOfType(payload);
 
     public UpdateSubscriptionState State
     {
@@ -161,8 +234,10 @@ public sealed class UpdateSubscription : IAsyncDisposable
     /// <summary>Drops queued updates and clears a resync/live-loss condition.</summary>
     public void Reset()
     {
+        List<AutoAckTicket>? dropped;
         lock (_gate)
         {
+            dropped = CollectTicketsLocked();
             _queue.Clear();
             _urgent.Clear();
             _liveEventsLost = false;
@@ -170,21 +245,25 @@ public sealed class UpdateSubscription : IAsyncDisposable
             if (!_completed)
                 _state = UpdateSubscriptionState.Active;
         }
+        DropTickets(dropped);
     }
 
     public ValueTask DisposeAsync()
     {
+        List<AutoAckTicket>? dropped;
         lock (_gate)
         {
             if (_completed)
                 return ValueTask.CompletedTask;
             _completed = true;
             _state = UpdateSubscriptionState.Completed;
+            dropped = CollectTicketsLocked();
             _queue.Clear();
             _urgent.Clear();
             _live.Clear();
             _signal.TrySetResult(true);
         }
+        DropTickets(dropped);
         _onRemoved?.Invoke(this);
         return ValueTask.CompletedTask;
     }
@@ -216,6 +295,7 @@ public sealed class UpdateSubscription : IAsyncDisposable
                 return PublishOutcome.Ignored;
 
             if (update.Category == UpdateCategory.Live && update.CoalesceKey != 0
+                && update.Ticket is null
                 && _live.TryGetValue(update.CoalesceKey, out var existing))
             {
                 existing.Value = new DeliveredUpdate
@@ -255,6 +335,36 @@ public sealed class UpdateSubscription : IAsyncDisposable
         var signal = _signal;
         _signal = NewSignal();
         signal.TrySetResult(true);
+    }
+
+    private List<AutoAckTicket>? CollectTicketsLocked()
+    {
+        // A manual subscription shares the delivered object but is never counted in
+        // <see cref="AutoAckTicket.Remaining"/>; dropping its queue must not settle a ticket that
+        // belongs to the automatic handlers.
+        if (!_autoAck)
+            return null;
+        List<AutoAckTicket>? dropped = null;
+        foreach (var update in _queue)
+        {
+            if (update.Ticket is { } ticket)
+                (dropped ??= []).Add(ticket);
+        }
+        foreach (var update in _urgent)
+        {
+            if (update.Ticket is { } ticket)
+                (dropped ??= []).Add(ticket);
+        }
+        return dropped;
+    }
+
+    private void DropTickets(List<AutoAckTicket>? dropped)
+    {
+        if (dropped is null || _onTicketDropped is null)
+            return;
+        // Called without this subscription's lock: the engine takes its own gate in the callback.
+        foreach (var ticket in dropped)
+            _onTicketDropped(ticket);
     }
 
     private DeliveredUpdate DequeueLocked()

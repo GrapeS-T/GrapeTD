@@ -19,7 +19,7 @@ if (args.Length != 0)
             case "storage": await StorageVectors.RunAsync(); break;
             case "updates": await UpdateVectors.RunAsync(); break;
             case "rpc": await RpcVectors.RunAsync(); break;
-            case "media": MediaVectors.Run(); break;
+            case "media": await MediaVectors.RunAsync(); break;
             case "auth": AuthorizationVectors.Run(); break;
             case "workflows": ClientWorkflowVectors.Run(); break;
             case "secret": SecretChatVectors.Run(); break;
@@ -51,7 +51,7 @@ await Socks5Vectors.RunAsync();
 await StorageVectors.RunAsync();
 await UpdateVectors.RunAsync();
 await RpcVectors.RunAsync();
-MediaVectors.Run();
+await MediaVectors.RunAsync();
 AuthorizationVectors.Run();
 ClientWorkflowVectors.Run();
 SecretChatVectors.Run();

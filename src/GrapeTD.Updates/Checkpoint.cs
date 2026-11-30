@@ -94,6 +94,12 @@ public enum UpdateNoticeKind
 
     /// <summary>A channel could not be tracked without discarding another unresolved checkpoint.</summary>
     ChannelTrackingLimit,
+
+    /// <summary>
+    /// An <c>On&lt;T&gt;</c> handler threw. The event is not acknowledged and its sequence stops
+    /// advancing the checkpoint until the application acknowledges explicitly; payload is the error.
+    /// </summary>
+    HandlerFailed,
 }
 
 /// <summary>Out-of-band engine state transition, independent of delivered update payloads.</summary>

@@ -1,6 +1,10 @@
+using System.Buffers.Binary;
+using System.Net;
+using System.Net.Sockets;
 using System.Security.Cryptography;
 using GrapeTD.Api.Schema;
 using GrapeTD.Client;
+using GrapeTD.Transport;
 
 namespace GrapeTD.Tests;
 
@@ -10,10 +14,11 @@ namespace GrapeTD.Tests;
 /// </summary>
 internal static class MediaVectors
 {
-    internal static void Run()
+    internal static async Task RunAsync()
     {
         CheckPartLayout();
         CheckDownloadLayout();
+        await CheckFullChunkFrameAsync();
         CheckCheckpoints();
         CheckHashRegistry();
         CheckDownloadWindow();
@@ -66,6 +71,55 @@ internal static class MediaVectors
         Require(MediaTransferLayout.AlignDown(1048576 + 1234, 1048576) == 1048576, "Resume alignment did not round down to the window.");
         Require(MediaTransferLayout.AlignDown(4097, 4096) == 4096, "Resume alignment did not round down to a 4 KiB boundary.");
         Require(MediaTransferLayout.AlignDown(4095, 4096) == 0, "Resume alignment rounded a prefix upward.");
+    }
+
+    private static async Task CheckFullChunkFrameAsync()
+    {
+        // upload.file adds 16 TL bytes, rpc_result adds 12, plus the two MTProto headers and padding.
+        // The CDN answer has 8 fewer TL bytes and needs 8 more padding bytes at this frame size.
+        int frameLength = new MediaTransferOptions().DownloadChunkSize + 16 + 12 + 32 + 24 + 1012;
+        byte[] wire = new byte[sizeof(int) + frameLength];
+        BinaryPrimitives.WriteInt32LittleEndian(wire, frameLength);
+        wire[^1] = 0x7E;
+
+        using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        using var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        var route = TransportRoute.Direct((IPEndPoint)listener.LocalEndpoint);
+        foreach (DcRole role in new[] { DcRole.Media, DcRole.Cdn })
+        {
+            var (link, _) = await RawAccountClient.ConnectSessionLinkAsync(route, role, guard.Token);
+            using (link)
+            using (var peer = await listener.AcceptTcpClientAsync(guard.Token))
+            using (var stream = peer.GetStream())
+            {
+                await stream.ReadExactlyAsync(new byte[4], guard.Token);
+                var receive = link.ReceiveAsync(guard.Token).AsTask();
+                await stream.WriteAsync(wire, guard.Token);
+                using var frame = await receive;
+                Require(frame.Memory.Length == frameLength && frame.Memory.Span[^1] == 0x7E,
+                    $"The {role} link truncated a full download chunk's frame.");
+            }
+        }
+
+        var (ordinary, _) = await RawAccountClient.ConnectSessionLinkAsync(route, DcRole.Ordinary, guard.Token);
+        using (ordinary)
+        using (var peer = await listener.AcceptTcpClientAsync(guard.Token))
+        using (var stream = peer.GetStream())
+        {
+            await stream.ReadExactlyAsync(new byte[4], guard.Token);
+            await stream.WriteAsync(wire.AsMemory(0, sizeof(int)), guard.Token);
+            peer.Client.Shutdown(SocketShutdown.Send);
+            try
+            {
+                using var frame = await ordinary.ReceiveAsync(guard.Token);
+            }
+            catch (InvalidDataException)
+            {
+                return;
+            }
+        }
+        throw new Exception("The ordinary MTProto link accepted a media-sized frame.");
     }
 
     private static void CheckCheckpoints()

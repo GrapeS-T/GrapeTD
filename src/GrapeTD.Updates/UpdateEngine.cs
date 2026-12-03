@@ -36,6 +36,10 @@ public sealed class UpdateEngine : IAsyncDisposable
     private readonly LinkedList<long> _channelLru = new();
     private readonly List<UpdateSubscription> _subscriptions = [];
     private readonly Dictionary<long, Task> _channelRecovery = new();
+    // Pace background difference reads across channels, never interactive or global reads.
+    private readonly SemaphoreSlim _channelDifferenceGate = new(1, 1);
+    private static readonly TimeSpan ChannelDifferenceInterval = TimeSpan.FromMilliseconds(500);
+    private long? _lastChannelDifference;
     private readonly CancellationTokenSource _dispose = new();
     private readonly List<UpdateEngineNotice> _pendingNotices = [];
     private readonly Queue<UpdatesEnvelope> _globalBuffer = new();
@@ -186,6 +190,7 @@ public sealed class UpdateEngine : IAsyncDisposable
             }
             else
             {
+                Task global;
                 lock (_gate)
                 {
                     // Any restart reconciles from the saved checkpoint, not only a checkpoint that
@@ -206,9 +211,10 @@ public sealed class UpdateEngine : IAsyncDisposable
                         EnsureChannelRecoveryLocked(channelId);
                     }
                     EnsureGlobalRecoveryLocked();
+                    global = _globalRecovery!;
                 }
                 FlushNotices();
-                await WhenSettledAsync(cancellationToken).ConfigureAwait(false);
+                await global.WaitAsync(cancellationToken).ConfigureAwait(false);
             }
         }
         catch
@@ -1301,6 +1307,27 @@ public sealed class UpdateEngine : IAsyncDisposable
         return true;
     }
 
+    private async ValueTask<ChannelDifferenceResult> ReadChannelDifferenceAsync(long channelId, int pts,
+        CancellationToken token)
+    {
+        await _channelDifferenceGate.WaitAsync(token).ConfigureAwait(false);
+        try
+        {
+            var clock = _options.TimeProvider;
+            if (_lastChannelDifference is { } last)
+            {
+                var delay = ChannelDifferenceInterval - clock.GetElapsedTime(last);
+                if (delay > TimeSpan.Zero)
+                    await Task.Delay(delay, clock, token).ConfigureAwait(false);
+            }
+            _lastChannelDifference = clock.GetTimestamp();
+        }
+        finally { _channelDifferenceGate.Release(); }
+
+        return await _backend.GetChannelDifferenceAsync(channelId, pts, _options.DifferenceSliceLimit, token)
+            .ConfigureAwait(false);
+    }
+
     private async Task RunChannelRecoveryAsync(long channelId, CancellationToken cancellationToken)
     {
         try
@@ -1321,8 +1348,7 @@ public sealed class UpdateEngine : IAsyncDisposable
                 ChannelDifferenceResult result;
                 try
                 {
-                    result = await _backend
-                        .GetChannelDifferenceAsync(channelId, from, _options.DifferenceSliceLimit, cancellationToken)
+                    result = await ReadChannelDifferenceAsync(channelId, from, cancellationToken)
                         .ConfigureAwait(false);
                 }
                 catch (PeerResolutionRequiredException)

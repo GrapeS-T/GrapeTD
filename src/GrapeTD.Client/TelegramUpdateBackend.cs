@@ -40,6 +40,14 @@ internal sealed class TelegramUpdateBackend(RawAccountClient client) : IUpdateBa
         };
     }
 
+    internal static UpdatesGetChannelDifference ChannelDifference(InputChannelBase channel, int pts, int limit) => new()
+    {
+        Channel = channel, Filter = new ChannelMessagesFilterEmpty(),
+        // Zero denotes an unknown local checkpoint, not a valid wire timestamp.
+        Pts = pts == 0 ? 1 : pts,
+        Limit = pts == 0 ? 10 : limit,
+    };
+
     public async ValueTask<ChannelDifferenceResult> GetChannelDifferenceAsync(long channelId, int pts, int limit, CancellationToken ct)
     {
         var budget = client.CreateBudget(null);
@@ -50,10 +58,8 @@ internal sealed class TelegramUpdateBackend(RawAccountClient client) : IUpdateBa
             var (channel, _) = await ResolveChannelAsync(channelId, ct).ConfigureAwait(false);
             try
             {
-                difference = await client.InvokeFacadeAsync(new UpdatesGetChannelDifference
-                {
-                    Channel = channel, Filter = new ChannelMessagesFilterEmpty(), Pts = pts, Limit = limit,
-                }, budget.Remaining(), 1, ct).ConfigureAwait(false);
+                difference = await client.InvokeFacadeAsync(ChannelDifference(channel, pts, limit),
+                    budget.Remaining(), 1, ct).ConfigureAwait(false);
                 break;
             }
             catch (RpcErrorException error) when (error.ErrorType is "CHANNEL_INVALID" or "CHANNEL_PRIVATE" or

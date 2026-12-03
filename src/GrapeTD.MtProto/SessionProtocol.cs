@@ -113,7 +113,7 @@ public sealed partial class MtSession
         {
             // A failed write always closes the link; do not wait for the reader to discover it.
             if (Volatile.Read(ref _linkSnapshot) is not null)
-                DetachLink();
+                OnLinkFailed(new LinkFailedCommand(command.Generation, command.Error));
             return true;
         }
 
@@ -122,12 +122,17 @@ public sealed partial class MtSession
         return true;
     }
 
+    private static readonly ActivitySource LinkEvents = new("GrapeTD.MtProto.Link");
+
     private bool OnLinkFailed(LinkFailedCommand command)
     {
         if (command.Generation != Volatile.Read(ref _linkGeneration))
             return true;
         if (Volatile.Read(ref _linkSnapshot) is null)
             return true;
+        using var loss = LinkEvents.StartActivity("lost");
+        loss?.SetTag("failure", command.Error.GetType().Name);
+        loss?.SetTag("generation", command.Generation);
         DetachLink();
         return true;
     }
@@ -148,6 +153,8 @@ public sealed partial class MtSession
         var snapshot = new LinkSnapshot(generation, command.Link, _linkLifetime.Token);
         Volatile.Write(ref _linkSnapshot, snapshot);
         Volatile.Write(ref _connected, 1);
+        using var attach = LinkEvents.StartActivity("attached");
+        attach?.SetTag("generation", generation);
         _ = RunReaderAsync(snapshot);
         SendStateRequests();
         FlushSends();

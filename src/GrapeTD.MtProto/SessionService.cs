@@ -31,6 +31,7 @@ internal static class SessionService
     public const uint DestroySessionOkId = 0xE22045FC;
     public const uint DestroySessionNoneId = 0x62D350C9;
     public const uint HttpWaitId = 0x9299359F;
+    public const uint PingDelayDisconnectId = 0xF3427B8C;
 
     public const int MaxGzipDepth = 2;
 
@@ -46,6 +47,22 @@ internal static class SessionService
             writer.WriteInt64(id);
         if (writer.Written != buffer.Length)
             throw new InvalidOperationException("TL writer size mismatch for msgs_state_req.");
+        return buffer;
+    }
+
+    /// <summary>
+    /// <c>ping_delay_disconnect#f3427b8c</c>: the keepalive that also tells the server how long it
+    /// may keep this link after the client stops sending. Without it the server closes an idle link.
+    /// </summary>
+    public static byte[] WritePingDelayDisconnect(long pingId, int disconnectDelay)
+    {
+        var buffer = new byte[16];
+        var writer = new TlWriter(buffer);
+        writer.WriteUInt32(PingDelayDisconnectId);
+        writer.WriteInt64(pingId);
+        writer.WriteInt32(disconnectDelay);
+        if (writer.Written != buffer.Length)
+            throw new InvalidOperationException("TL writer size mismatch for ping_delay_disconnect.");
         return buffer;
     }
 

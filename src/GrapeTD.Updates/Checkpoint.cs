@@ -100,6 +100,12 @@ public enum UpdateNoticeKind
     /// advancing the checkpoint until the application acknowledges explicitly; payload is the error.
     /// </summary>
     HandlerFailed,
+
+    /// <summary>
+    /// A global difference failed and is being retried. The gap stays open meanwhile, so live
+    /// updates are buffered and not delivered; payload is the error.
+    /// </summary>
+    RecoveryFailed,
 }
 
 /// <summary>Out-of-band engine state transition, independent of delivered update payloads.</summary>

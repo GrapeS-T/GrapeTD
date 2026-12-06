@@ -100,8 +100,22 @@ public sealed partial class MtSession
         ApplyCancellations();
         ApplyDeadlines();
         EvictLateResults();
+        SendKeepAlive();
         FlushSends();
         return true;
+    }
+
+    private void SendKeepAlive()
+    {
+        if (Volatile.Read(ref _linkSnapshot) is null)
+            return;
+        long now = _options.TimeProvider.GetTimestamp();
+        if (_lastPingAt != 0 && _options.TimeProvider.GetElapsedTime(_lastPingAt, now) < PingInterval)
+            return;
+        _lastPingAt = now;
+        byte[] body = SessionService.WritePingDelayDisconnect(Random.Shared.NextInt64(), PingDisconnectDelay);
+        EnqueueControl(EncryptMessage(NextMessageId(contentRelated: false, out int seqNo), seqNo, body),
+            OutboundKind.StateRequest);
     }
 
     private bool OnWriteCompleted(WriteCompletedCommand command)
@@ -123,6 +137,13 @@ public sealed partial class MtSession
     }
 
     private static readonly ActivitySource LinkEvents = new("GrapeTD.MtProto.Link");
+
+    // The server drops a link that never pings, and a dropped link silently stops the update
+    // stream until the next write fails. Keep the link alive well inside that window and tell the
+    // server how long it may hold the link after the last frame.
+    private static readonly TimeSpan PingInterval = TimeSpan.FromSeconds(60);
+    private const int PingDisconnectDelay = 75;
+    private long _lastPingAt;
 
     private bool OnLinkFailed(LinkFailedCommand command)
     {
@@ -155,6 +176,7 @@ public sealed partial class MtSession
         Volatile.Write(ref _connected, 1);
         using var attach = LinkEvents.StartActivity("attached");
         attach?.SetTag("generation", generation);
+        _lastPingAt = 0;
         _ = RunReaderAsync(snapshot);
         SendStateRequests();
         FlushSends();

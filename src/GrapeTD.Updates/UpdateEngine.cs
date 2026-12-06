@@ -1094,6 +1094,7 @@ public sealed class UpdateEngine : IAsyncDisposable
 
     private async Task RunGlobalRecoveryAsync(CancellationToken cancellationToken)
     {
+        Type? reportedFailure = null;
         try
         {
             while (true)
@@ -1129,8 +1130,17 @@ public sealed class UpdateEngine : IAsyncDisposable
                 {
                     return;
                 }
-                catch (Exception) when (!cancellationToken.IsCancellationRequested)
+                catch (Exception error) when (!cancellationToken.IsCancellationRequested)
                 {
+                    // A difference that keeps failing never advances the engine point, and every
+                    // live global event stays buffered behind the gap. Name each distinct failure
+                    // instead of retrying it invisibly; a repeat is already visible as the open gap.
+                    if (reportedFailure != error.GetType())
+                    {
+                        reportedFailure = error.GetType();
+                        lock (_gate) AddNoticeLocked(new UpdateEngineNotice(UpdateNoticeKind.RecoveryFailed, Payload: error));
+                        FlushNotices();
+                    }
                     if (!await DelayRetryAsync(cancellationToken).ConfigureAwait(false))
                         return;
                     continue;
@@ -1139,6 +1149,7 @@ public sealed class UpdateEngine : IAsyncDisposable
                 GlobalStep step;
                 lock (_gate)
                     step = ApplyGlobalDifferenceLocked(result, gapVersion != _globalGapVersion);
+                reportedFailure = null;
 
                 if (step == GlobalStep.NeedServerState)
                 {

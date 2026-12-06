@@ -193,8 +193,8 @@ public sealed class UpdateEngine : IAsyncDisposable
                 Task global;
                 lock (_gate)
                 {
-                    // Any restart reconciles from the saved checkpoint, not only a checkpoint that
-                    // was already marked as broken.
+                    // The global sequence is cheap to reconcile and holds every live private-chat
+                    // update, so it always resumes from the saved checkpoint.
                     _globalGap = true;
                     RebaseGlobalAutoAckLocked();
                     foreach (var (channelId, channel) in _channels)
@@ -206,9 +206,16 @@ public sealed class UpdateEngine : IAsyncDisposable
                         // marks it broken again. A cold peer table is not proof of unresolvability.
                         channel.Broken = false;
                         channel.AutoAck.Rebase(channel.AckPts);
-                        channel.Gap = true;
-                        channel.EpisodeOpen = true;
-                        EnsureChannelRecoveryLocked(channelId);
+                        // A channel with a saved point needs no reconciliation of its own: the next
+                        // live event either matches that point and is delivered, or jumps past it
+                        // and opens the channel's gap right there. Forcing every saved channel into
+                        // a gap instead starts one difference per channel at the paced interval,
+                        // which for a large dialog list keeps every supergroup silent for minutes
+                        // after each start. A channel without a point still has to ask for one.
+                        channel.Gap = channel.Pts == 0;
+                        channel.EpisodeOpen = channel.Gap;
+                        if (channel.Gap)
+                            EnsureChannelRecoveryLocked(channelId);
                     }
                     EnsureGlobalRecoveryLocked();
                     global = _globalRecovery!;

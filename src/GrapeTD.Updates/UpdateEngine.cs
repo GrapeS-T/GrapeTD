@@ -705,14 +705,13 @@ public sealed class UpdateEngine : IAsyncDisposable
             return;
         if (qts > expected)
         {
-            if (_applyingDifference)
+            if (!_applyingDifference)
             {
-                _differenceInconsistent = true;
+                StartGlobalGapLocked();
+                BufferGlobalLocked(update);
                 return;
             }
-            StartGlobalGapLocked();
-            BufferGlobalLocked(update);
-            return;
+            // Same authority as pts: the difference state already covers this interval.
         }
         _globalEngine = _globalEngine with { Qts = qts };
         DeliverLocked(update);
@@ -756,11 +755,9 @@ public sealed class UpdateEngine : IAsyncDisposable
             return;
         if (cursor.Pts > expected)
         {
-            if (_applyingDifference)
-            {
-                _differenceInconsistent = true;
-                return;
-            }
+            // A channel sequence is independent of the global one: opening its own gap is the
+            // correct reaction even inside a global difference, whose interval says nothing about
+            // this channel's pts.
             StartChannelGapLocked(channel);
             BufferChannelLocked(channel, update);
             return;

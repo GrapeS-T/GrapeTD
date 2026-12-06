@@ -204,15 +204,18 @@ public sealed class UpdateEngine : IAsyncDisposable
                         // A broken channel is not decided here: the ordinary resolver behind
                         // IUpdateBackend gets one attempt and only a real resolution failure
                         // marks it broken again. A cold peer table is not proof of unresolvability.
+                        var stalled = channel.Broken;
                         channel.Broken = false;
                         channel.AutoAck.Rebase(channel.AckPts);
-                        // A channel with a saved point needs no reconciliation of its own: the next
-                        // live event either matches that point and is delivered, or jumps past it
-                        // and opens the channel's gap right there. Forcing every saved channel into
-                        // a gap instead starts one difference per channel at the paced interval,
-                        // which for a large dialog list keeps every supergroup silent for minutes
-                        // after each start. A channel without a point still has to ask for one.
-                        channel.Gap = channel.Pts == 0;
+                        // A healthy channel with a saved point needs no reconciliation of its own: the
+                        // next live event either matches that point and is delivered, or jumps past it
+                        // and opens the channel's gap right there. Forcing every saved channel into a
+                        // gap instead starts one difference per channel at the paced interval, which
+                        // for a large dialog list keeps every supergroup silent for minutes after each
+                        // start. A channel without a point still has to ask for one, and a channel the
+                        // engine had already given up on cannot recover from a live event at all: it
+                        // drops them, so it keeps its retry here.
+                        channel.Gap = stalled || channel.Pts == 0;
                         channel.EpisodeOpen = channel.Gap;
                         if (channel.Gap)
                             EnsureChannelRecoveryLocked(channelId);

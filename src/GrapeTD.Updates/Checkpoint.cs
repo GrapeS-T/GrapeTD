@@ -106,7 +106,23 @@ public enum UpdateNoticeKind
     /// updates are buffered and not delivered; payload is the error.
     /// </summary>
     RecoveryFailed,
+
+    /// <summary>
+    /// One global difference attempt settled without closing the gap. Payload is a
+    /// <see cref="RecoveryStep"/>: cursors and counters only, never a payload.
+    /// </summary>
+    RecoveryStep,
 }
+
+/// <summary>Why one global difference attempt did not close the gap. Cursors and counters only.</summary>
+public sealed record RecoveryStep(
+    string Kind,
+    int FromPts,
+    int EnginePts,
+    int? NextPts,
+    int Buffered,
+    bool Inconsistent,
+    bool BufferOverflow);
 
 /// <summary>Out-of-band engine state transition, independent of delivered update payloads.</summary>
 public sealed record UpdateEngineNotice(UpdateNoticeKind Kind, long? ChannelId = null, object? Payload = null);

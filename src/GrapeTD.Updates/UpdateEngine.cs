@@ -1148,7 +1148,15 @@ public sealed class UpdateEngine : IAsyncDisposable
 
                 GlobalStep step;
                 lock (_gate)
+                {
+                    bool inconsistent = _differenceInconsistent;
+                    bool overflow = _globalBufferOverflow;
                     step = ApplyGlobalDifferenceLocked(result, gapVersion != _globalGapVersion);
+                    if (step == GlobalStep.Continue)
+                        AddNoticeLocked(new UpdateEngineNotice(UpdateNoticeKind.RecoveryStep,
+                            Payload: new RecoveryStep(result.Kind.ToString(), from.Pts, _globalEngine.Pts,
+                                result.NextCursors?.Pts, _globalBufferedEvents, inconsistent, overflow)));
+                }
                 reportedFailure = null;
 
                 if (step == GlobalStep.NeedServerState)

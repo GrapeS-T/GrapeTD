@@ -678,14 +678,16 @@ public sealed class UpdateEngine : IAsyncDisposable
             return;
         if (pts > expected)
         {
-            if (_applyingDifference)
+            if (!_applyingDifference)
             {
-                _differenceInconsistent = true;
+                StartGlobalGapLocked();
+                BufferGlobalLocked(update);
                 return;
             }
-            StartGlobalGapLocked();
-            BufferGlobalLocked(update);
-            return;
+            // Inside a difference the interval is already authoritative. `new_messages` consume
+            // global pts but arrive without a cursor, so the first `other_updates` entry always
+            // jumps past `pts + count`; rejecting that jump left every difference unusable and the
+            // gap open forever. Adopt the point the server just named.
         }
         _globalEngine = _globalEngine with { Pts = pts };
         DeliverLocked(update);
@@ -1149,13 +1151,12 @@ public sealed class UpdateEngine : IAsyncDisposable
                 GlobalStep step;
                 lock (_gate)
                 {
-                    bool inconsistent = _differenceInconsistent;
-                    bool overflow = _globalBufferOverflow;
                     step = ApplyGlobalDifferenceLocked(result, gapVersion != _globalGapVersion);
                     if (step == GlobalStep.Continue)
                         AddNoticeLocked(new UpdateEngineNotice(UpdateNoticeKind.RecoveryStep,
                             Payload: new RecoveryStep(result.Kind.ToString(), from.Pts, _globalEngine.Pts,
-                                result.NextCursors?.Pts, _globalBufferedEvents, inconsistent, overflow)));
+                                result.NextCursors?.Pts, _globalBufferedEvents, _differenceInconsistent,
+                                _globalBufferOverflow)));
                 }
                 reportedFailure = null;
 

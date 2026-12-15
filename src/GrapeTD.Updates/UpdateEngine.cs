@@ -42,30 +42,49 @@ public sealed class UpdateEngine : IAsyncDisposable
     private long? _lastChannelDifference;
     private long _priorityChannelId;
     private CancellationTokenSource _priorityChanged = new();
+    private ITimer? _priorityPollTimer;
+    private long _priorityPollChannelId;
+    private Task? _priorityPollTask;
+    private CancellationTokenSource? _priorityPollStop;
 
     /// <summary>
     /// Marks one open channel as latency-critical so its <c>updates.getChannelDifference</c> calls
     /// bypass the background <c>ChannelDifferenceInterval</c> pacing gate, immediately waking any
-    /// recovery task for that channel already queued behind background channels. Pass <see langword="null"/> to clear.
+    /// recovery task for that channel already queued behind background channels, and enables
+    /// periodic <c>updates.getChannelDifference</c> polling when configured. Pass <see langword="null"/> to clear.
     /// </summary>
     public void SetPriorityChannel(long? channelId)
     {
         var next = channelId is > 0 ? channelId.Value : 0;
         if (Interlocked.Exchange(ref _priorityChannelId, next) == next)
             return;
-        if (next == 0)
-            return;
-        CancellationTokenSource? previous;
+        CancellationTokenSource? previousPriorityChanged = null;
+        CancellationTokenSource? previousPollStop = null;
         lock (_gate)
         {
             if (_disposed)
                 return;
-            previous = _priorityChanged;
-            _priorityChanged = new CancellationTokenSource();
+            previousPollStop = _priorityPollStop;
+            _priorityPollStop = null;
+            StopPriorityPollTimerLocked();
+            if (next != 0)
+            {
+                previousPriorityChanged = _priorityChanged;
+                _priorityChanged = new CancellationTokenSource();
+                ResetPriorityPollTimerLocked();
+            }
         }
-        try { previous.Cancel(); }
-        catch (ObjectDisposedException) { }
-        finally { previous.Dispose(); }
+        if (previousPollStop is not null)
+        {
+            try { previousPollStop.Cancel(); }
+            catch (ObjectDisposedException) { }
+        }
+        if (previousPriorityChanged is not null)
+        {
+            try { previousPriorityChanged.Cancel(); }
+            catch (ObjectDisposedException) { }
+            finally { previousPriorityChanged.Dispose(); }
+        }
     }
     private readonly CancellationTokenSource _dispose = new();
     private readonly List<UpdateEngineNotice> _pendingNotices = [];
@@ -142,6 +161,7 @@ public sealed class UpdateEngine : IAsyncDisposable
             _globalDecodeFailed = false;
             _globalBufferOverflow = false;
             ClearGlobalReorderLocked();
+            StopPriorityPollTimerLocked();
             foreach (var channel in _channels.Values)
                 ClearChannelReorderLocked(channel);
             _channels.Clear();
@@ -276,6 +296,7 @@ public sealed class UpdateEngine : IAsyncDisposable
             // arrival order, through the normal gap-checking path.
             ReplayStartBufferLocked();
             EnsureGlobalRecoveryLocked();
+            ResetPriorityPollTimerLocked();
             settle = _globalGap || _channelRecovery.Count != 0;
         }
         FlushNotices();
@@ -444,6 +465,34 @@ public sealed class UpdateEngine : IAsyncDisposable
         FlushNotices();
     }
 
+    /// <summary>
+    /// Starts reconciliation for the currently active priority channel, if one is set and not
+    /// broken or awaiting reset. Useful after a link reconnect so missed channel updates are
+    /// fetched immediately without waiting for the next push or poll interval.
+    /// </summary>
+    public void SignalPriorityChannelGap()
+    {
+        lock (_gate)
+        {
+            if (_disposed)
+                return;
+            long id = Volatile.Read(ref _priorityChannelId);
+            if (id <= 0)
+                return;
+            if (_channels.TryGetValue(id, out var existing))
+            {
+                if (existing.Broken || existing.RequiresReset)
+                    return;
+                StartChannelGapLocked(existing);
+            }
+            else if (GetOrCreateChannelLocked(id) is { } channel)
+            {
+                StartChannelGapLocked(channel);
+            }
+        }
+        FlushNotices();
+    }
+
     /// <summary>Seeds an untracked channel from a dialog's <c>pts</c>.</summary>
     public void SeedChannel(long channelId, int pts)
     {
@@ -507,6 +556,8 @@ public sealed class UpdateEngine : IAsyncDisposable
                     channel.EpisodeOpen = false;
                     AddNoticeLocked(new UpdateEngineNotice(UpdateNoticeKind.GapRecovered, channelId));
                 }
+                if (channelId == Volatile.Read(ref _priorityChannelId))
+                    ResetPriorityPollTimerLocked();
             }
             else
             {
@@ -571,6 +622,8 @@ public sealed class UpdateEngine : IAsyncDisposable
             }
             channel.Pts = pts;
             DrainChannelReorderLocked(channel);
+            if (channelId == Volatile.Read(ref _priorityChannelId))
+                ResetPriorityPollTimerLocked();
             if (!channel.AutoAck.Blocked && channel.AutoAck.Pending == 0)
             {
                 CoverAutoAckLocked(channel.AutoAck, channel.Pts);
@@ -723,6 +776,7 @@ public sealed class UpdateEngine : IAsyncDisposable
     {
         Task[] pending;
         UpdateSubscription[] subscriptions;
+        CancellationTokenSource? priorityPollStop;
         lock (_gate)
         {
             if (_disposed)
@@ -731,6 +785,9 @@ public sealed class UpdateEngine : IAsyncDisposable
             pending = PendingRecoveryLocked();
             subscriptions = [.. _subscriptions];
             _subscriptions.Clear();
+            priorityPollStop = _priorityPollStop;
+            _priorityPollStop = null;
+            StopPriorityPollTimerLocked();
             ClearGlobalReorderLocked();
             foreach (var channel in _channels.Values)
                 ClearChannelReorderLocked(channel);
@@ -743,6 +800,11 @@ public sealed class UpdateEngine : IAsyncDisposable
             _pendingNotices.Clear();
         }
         await _dispose.CancelAsync().ConfigureAwait(false);
+        if (priorityPollStop is not null)
+        {
+            try { priorityPollStop.Cancel(); }
+            catch (ObjectDisposedException) { }
+        }
         try { _priorityChanged.Cancel(); }
         catch (ObjectDisposedException) { }
         try
@@ -779,6 +841,8 @@ public sealed class UpdateEngine : IAsyncDisposable
             return;
         }
 
+        var updates = OrderEnvelopeUpdates(envelope.Updates);
+
         if (envelope.Seq > 0)
         {
             if (envelope.Seq <= _globalEngine.Seq)
@@ -789,7 +853,7 @@ public sealed class UpdateEngine : IAsyncDisposable
                 // updatesCombined may span several sequence numbers; the container is atomic, so
                 // it waits for the difference as a whole.
                 StartGlobalGapLocked();
-                BufferGlobalEventsLocked(envelope.Updates, envelope.SeqStart, envelope.Seq, envelope.Date);
+                BufferGlobalEventsLocked(updates, envelope.SeqStart, envelope.Seq, envelope.Date);
                 return;
             }
         }
@@ -797,7 +861,7 @@ public sealed class UpdateEngine : IAsyncDisposable
         if (!_globalGap && envelope.Date > _globalEngine.Date)
             _globalEngine = _globalEngine with { Date = envelope.Date };
 
-        foreach (var update in envelope.Updates)
+        foreach (var update in updates)
             ApplyEventLocked(update);
 
         if (envelope.Seq > 0 && envelope.Seq > _globalEngine.Seq && !_globalGap)
@@ -954,7 +1018,11 @@ public sealed class UpdateEngine : IAsyncDisposable
         channel.Pts = cursor.Pts;
         DeliverLocked(update);
         if (!_applyingDifference)
+        {
             DrainChannelReorderLocked(channel);
+            if (channel.ChannelId == Volatile.Read(ref _priorityChannelId))
+                ResetPriorityPollTimerLocked();
+        }
     }
 
     private void DeliverLocked(UpdateEvent update)
@@ -1193,15 +1261,114 @@ public sealed class UpdateEngine : IAsyncDisposable
     {
         channel.Gap = true;
         channel.EpisodeOpen = true;
+        if (channel.ChannelId == Volatile.Read(ref _priorityChannelId))
+            StopPriorityPollTimerLocked();
         EscalateChannelReorderLocked(channel);
         EnsureChannelRecoveryLocked(channel.ChannelId);
     }
 
+    private static bool ComesBefore(UpdateCursor a, UpdateCursor b)
+    {
+        if (a.Pts != b.Pts)
+            return a.Pts < b.Pts;
+        // Updates that advance pts (pts_count > 0) must be applied before state-carrying
+        // updates at the same pts (pts_count == 0, e.g. UpdateReadChannelInbox).
+        return a.PtsCount > 0 && b.PtsCount == 0;
+    }
+
+    private static IReadOnlyList<UpdateEvent> OrderEnvelopeUpdates(IReadOnlyList<UpdateEvent> updates)
+    {
+        if (updates.Count <= 1)
+            return updates;
+
+        bool needsSort = false;
+        bool hasGlobal = false;
+        UpdateCursor lastGlobal = default;
+        long firstChannelId = 0;
+        UpdateCursor lastFirstChannel = default;
+        Dictionary<long, UpdateCursor>? otherChannels = null;
+
+        for (int i = 0; i < updates.Count; i++)
+        {
+            var cursor = updates[i].Cursor;
+            if (cursor.Scope == UpdateScope.GlobalPts)
+            {
+                if (hasGlobal && ComesBefore(cursor, lastGlobal))
+                {
+                    needsSort = true;
+                    break;
+                }
+                hasGlobal = true;
+                lastGlobal = cursor;
+            }
+            else if (cursor.Scope == UpdateScope.ChannelPts)
+            {
+                long channelId = cursor.ChannelId;
+                if (firstChannelId == 0 || firstChannelId == channelId)
+                {
+                    if (firstChannelId == channelId && ComesBefore(cursor, lastFirstChannel))
+                    {
+                        needsSort = true;
+                        break;
+                    }
+                    firstChannelId = channelId;
+                    lastFirstChannel = cursor;
+                }
+                else
+                {
+                    otherChannels ??= new Dictionary<long, UpdateCursor>();
+                    if (otherChannels.TryGetValue(channelId, out var prev) && ComesBefore(cursor, prev))
+                    {
+                        needsSort = true;
+                        break;
+                    }
+                    otherChannels[channelId] = cursor;
+                }
+            }
+        }
+
+        if (!needsSort)
+            return updates;
+
+        var ordered = new UpdateEvent[updates.Count];
+        for (int i = 0; i < updates.Count; i++)
+            ordered[i] = updates[i];
+
+        // Stable insertion sort within the slots of each GlobalPts / per-channel ChannelPts sequence,
+        // preserving the relative positions of cursor-less updates and unrelated sequences.
+        for (int i = 1; i < ordered.Length; i++)
+        {
+            var current = ordered[i];
+            var scope = current.Cursor.Scope;
+            if (scope is not (UpdateScope.GlobalPts or UpdateScope.ChannelPts))
+                continue;
+            int target = i;
+            for (int prev = i - 1; prev >= 0; prev--)
+            {
+                var candidate = ordered[prev];
+                if (candidate.Cursor.Scope == scope
+                    && (scope == UpdateScope.GlobalPts || candidate.Cursor.ChannelId == current.Cursor.ChannelId))
+                {
+                    if (ComesBefore(current.Cursor, candidate.Cursor))
+                    {
+                        ordered[target] = candidate;
+                        target = prev;
+                    }
+                    else
+                    {
+                        break;
+                    }
+                }
+            }
+            ordered[target] = current;
+        }
+        return ordered;
+    }
+
     private static void InsertSortedByPts(List<UpdateEvent> buffer, UpdateEvent update)
     {
-        int pts = update.Cursor.Pts;
         int index = buffer.Count;
-        while (index > 0 && buffer[index - 1].Cursor.Pts > pts)
+        while (index > 0 && ComesBefore(update.Cursor, buffer[index - 1].Cursor))
             index--;
         buffer.Insert(index, update);
     }
@@ -1275,6 +1442,7 @@ public sealed class UpdateEngine : IAsyncDisposable
 
     private void DrainChannelReorderLocked(ChannelState channel)
     {
+        bool delivered = false;
         while (channel.ReorderBuffer.Count > 0)
         {
             var next = channel.ReorderBuffer[0];
@@ -1289,6 +1457,7 @@ public sealed class UpdateEngine : IAsyncDisposable
                 channel.ReorderBuffer.RemoveAt(0);
                 channel.Pts = next.Cursor.Pts;
                 DeliverLocked(next);
+                delivered = true;
                 continue;
             }
             break;
@@ -1298,6 +1467,8 @@ public sealed class UpdateEngine : IAsyncDisposable
             channel.ReorderTimer.Dispose();
             channel.ReorderTimer = null;
         }
+        if (delivered && channel.ChannelId == Volatile.Read(ref _priorityChannelId))
+            ResetPriorityPollTimerLocked();
     }
 
     private static void ClearChannelReorderLocked(ChannelState channel)
@@ -1397,7 +1568,8 @@ public sealed class UpdateEngine : IAsyncDisposable
         while (candidate is not null)
         {
             var state = _channels[candidate.Value];
-            if (state.Pts == state.AckPts && !state.Gap && !state.Broken && !state.RequiresReset && state.ReorderBuffer.Count == 0)
+            if (state.Pts == state.AckPts && !state.Gap && !state.Broken && !state.RequiresReset
+                && state.ReorderBuffer.Count == 0 && candidate.Value != Volatile.Read(ref _priorityChannelId))
             {
                 _channels.Remove(candidate.Value);
                 _channelLru.Remove(candidate);
@@ -1755,6 +1927,14 @@ public sealed class UpdateEngine : IAsyncDisposable
 
                 if (result.Kind == ChannelDifferenceKind.TooLong)
                 {
+                    if (result.TimeoutMs > 0)
+                    {
+                        lock (_gate)
+                        {
+                            if (_channels.TryGetValue(channelId, out var ch))
+                                ch.PollTimeoutMs = result.TimeoutMs;
+                        }
+                    }
                     if (!await ResetChannelFromHistoryAsync(channelId, result, cancellationToken)
                         .ConfigureAwait(false))
                         return;
@@ -1769,6 +1949,8 @@ public sealed class UpdateEngine : IAsyncDisposable
                 {
                     if (!_channels.TryGetValue(channelId, out var channel) || !channel.Gap)
                         return;
+                    if (result.TimeoutMs > 0)
+                        channel.PollTimeoutMs = result.TimeoutMs;
                     if (channel.BufferOverflow)
                     {
                         channel.BufferOverflow = false;
@@ -1802,6 +1984,8 @@ public sealed class UpdateEngine : IAsyncDisposable
                                     channel.EpisodeOpen = false;
                                     AddNoticeLocked(new UpdateEngineNotice(UpdateNoticeKind.GapRecovered, channelId));
                                 }
+                                if (channelId == Volatile.Read(ref _priorityChannelId))
+                                    ResetPriorityPollTimerLocked();
                                 resolved = true;
                             }
                             else
@@ -2006,6 +2190,8 @@ public sealed class UpdateEngine : IAsyncDisposable
             return;
         channel.Broken = true;
         channel.Buffer.Clear();
+        if (channelId == Volatile.Read(ref _priorityChannelId))
+            StopPriorityPollTimerLocked();
         AddNoticeLocked(new UpdateEngineNotice(UpdateNoticeKind.PeerResolutionRequired, channelId));
     }
 
@@ -2015,7 +2201,207 @@ public sealed class UpdateEngine : IAsyncDisposable
             return;
         channel.RequiresReset = true;
         channel.Buffer.Clear();
+        if (channelId == Volatile.Read(ref _priorityChannelId))
+            StopPriorityPollTimerLocked();
         AddNoticeLocked(new UpdateEngineNotice(UpdateNoticeKind.ChannelResetRequired, channelId));
+    }
+
+    private TimeSpan GetPriorityPollIntervalLocked(long channelId)
+    {
+        int timeoutMs = _channels.TryGetValue(channelId, out var channel) ? channel.PollTimeoutMs : 0;
+        TimeSpan interval = timeoutMs > 0
+            ? TimeSpan.FromMilliseconds(timeoutMs)
+            : _options.PriorityChannelPollDefaultInterval;
+        if (interval < _options.PriorityChannelPollMinInterval)
+            interval = _options.PriorityChannelPollMinInterval;
+        if (interval > _options.PriorityChannelPollMaxInterval)
+            interval = _options.PriorityChannelPollMaxInterval;
+        return interval;
+    }
+
+    private void ResetPriorityPollTimerLocked()
+    {
+        if (_disposed || !_started || !_options.EnablePriorityChannelPolling)
+        {
+            StopPriorityPollTimerLocked();
+            return;
+        }
+        long channelId = Volatile.Read(ref _priorityChannelId);
+        if (channelId <= 0)
+        {
+            StopPriorityPollTimerLocked();
+            return;
+        }
+        if (_channels.TryGetValue(channelId, out var channel)
+            && (channel.Gap || channel.Broken || channel.RequiresReset))
+        {
+            StopPriorityPollTimerLocked();
+            return;
+        }
+        if (_priorityPollTask is not null)
+            return;
+
+        var dueTime = GetPriorityPollIntervalLocked(channelId);
+        if (_priorityPollTimer is not null && _priorityPollChannelId == channelId)
+        {
+            _priorityPollTimer.Change(dueTime, Timeout.InfiniteTimeSpan);
+            return;
+        }
+        StopPriorityPollTimerLocked();
+        _priorityPollChannelId = channelId;
+        _priorityPollTimer = _options.TimeProvider.CreateTimer(
+            OnPriorityPollTimeout, channelId, dueTime, Timeout.InfiniteTimeSpan);
+    }
+
+    private void StopPriorityPollTimerLocked()
+    {
+        if (_priorityPollTimer is not null)
+        {
+            _priorityPollTimer.Dispose();
+            _priorityPollTimer = null;
+        }
+        _priorityPollChannelId = 0;
+    }
+
+    private void OnPriorityPollTimeout(object? state)
+    {
+        long channelId = (long)state!;
+        lock (_gate)
+        {
+            if (_disposed || !_started || !_options.EnablePriorityChannelPolling)
+                return;
+            if (Volatile.Read(ref _priorityChannelId) != channelId || _priorityPollChannelId != channelId)
+                return;
+            if (_priorityPollTask is not null)
+                return;
+            if (_channels.TryGetValue(channelId, out var channel))
+            {
+                if (channel.Gap || channel.Broken || channel.RequiresReset)
+                    return;
+            }
+            else if (GetOrCreateChannelLocked(channelId) is null)
+            {
+                return;
+            }
+            var pollStop = CancellationTokenSource.CreateLinkedTokenSource(_dispose.Token);
+            _priorityPollStop = pollStop;
+            _priorityPollTask = Task.Run(() => RunPriorityChannelPollAsync(channelId, pollStop));
+        }
+    }
+
+    private async Task RunPriorityChannelPollAsync(long channelId, CancellationTokenSource pollStop)
+    {
+        var cancellationToken = pollStop.Token;
+        try
+        {
+            while (true)
+            {
+                int from;
+                lock (_gate)
+                {
+                    if (_disposed || cancellationToken.IsCancellationRequested)
+                        return;
+                    if (Volatile.Read(ref _priorityChannelId) != channelId)
+                        return;
+                    if (!_channels.TryGetValue(channelId, out var channel)
+                        || channel.Gap || channel.Broken || channel.RequiresReset)
+                        return;
+                    from = channel.Pts;
+                }
+
+                ChannelDifferenceResult result;
+                try
+                {
+                    // Priority channel polling bypasses the background _channelDifferenceGate directly.
+                    result = await _backend.GetChannelDifferenceAsync(
+                        channelId, from, _options.DifferenceSliceLimit, cancellationToken).ConfigureAwait(false);
+                }
+                catch (PeerResolutionRequiredException)
+                {
+                    lock (_gate)
+                        MarkChannelBrokenLocked(channelId);
+                    FlushNotices();
+                    return;
+                }
+                catch (ChannelResetRequiredException)
+                {
+                    lock (_gate)
+                        MarkChannelResetRequiredLocked(channelId);
+                    FlushNotices();
+                    return;
+                }
+                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                {
+                    return;
+                }
+                catch (Exception) when (!cancellationToken.IsCancellationRequested)
+                {
+                    return;
+                }
+
+                if (result.Kind == ChannelDifferenceKind.TooLong)
+                {
+                    if (result.TimeoutMs > 0)
+                    {
+                        lock (_gate)
+                        {
+                            if (_channels.TryGetValue(channelId, out var ch))
+                                ch.PollTimeoutMs = result.TimeoutMs;
+                        }
+                    }
+                    if (!await ResetChannelFromHistoryAsync(channelId, result, cancellationToken).ConfigureAwait(false))
+                        return;
+                    FlushNotices();
+                    lock (_gate)
+                    {
+                        if (_channels.TryGetValue(channelId, out var ch) && !ch.Broken && !ch.RequiresReset)
+                            StartChannelGapLocked(ch);
+                    }
+                    FlushNotices();
+                    return;
+                }
+
+                bool more = false;
+                lock (_gate)
+                {
+                    if (_disposed || !_channels.TryGetValue(channelId, out var channel))
+                        return;
+                    if (result.TimeoutMs > 0)
+                        channel.PollTimeoutMs = result.TimeoutMs;
+                    if (channel.Gap || channel.Broken || channel.RequiresReset)
+                        return;
+                    if (result.Kind != ChannelDifferenceKind.Empty && result.Envelope is not null)
+                    {
+                        if (!ApplyChannelDifferenceEnvelopeLocked(channelId, result.Envelope))
+                            return;
+                    }
+                    if (result.NewPts > channel.Pts)
+                    {
+                        channel.Pts = result.NewPts;
+                        if (!channel.AutoAck.Blocked && channel.AutoAck.Pending == 0)
+                            CoverAutoAckLocked(channel.AutoAck, channel.Pts);
+                    }
+                    TryCommitAutoAckLocked(channel.AutoAck);
+                    DrainChannelReorderLocked(channel);
+                    more = !result.Final && channel.Pts > from;
+                }
+                FlushNotices();
+                if (!more)
+                    return;
+            }
+        }
+        finally
+        {
+            lock (_gate)
+            {
+                if (ReferenceEquals(_priorityPollStop, pollStop))
+                    _priorityPollStop = null;
+                _priorityPollTask = null;
+                if (!_disposed && _started && Volatile.Read(ref _priorityChannelId) == channelId)
+                    ResetPriorityPollTimerLocked();
+            }
+            pollStop.Dispose();
+        }
     }
 
     // ----------------------------------------------------------------- helpers
@@ -2229,11 +2615,13 @@ public sealed class UpdateEngine : IAsyncDisposable
 
     private Task[] PendingRecoveryLocked()
     {
-        var pending = new List<Task>(_channelRecovery.Count + 1);
+        var pending = new List<Task>(_channelRecovery.Count + 2);
         if (_globalRecovery is not null)
             pending.Add(_globalRecovery);
         foreach (var task in _channelRecovery.Values)
             pending.Add(task);
+        if (_priorityPollTask is not null)
+            pending.Add(_priorityPollTask);
         return [.. pending];
     }
 
@@ -2324,6 +2712,12 @@ public sealed class UpdateEngine : IAsyncDisposable
         if (options.ReorderGracePeriod < TimeSpan.Zero)
             throw new ArgumentOutOfRangeException(nameof(options), "ReorderGracePeriod must not be negative.");
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(options.ReorderMaxPtsDelta);
+        if (options.PriorityChannelPollMinInterval <= TimeSpan.Zero)
+            throw new ArgumentOutOfRangeException(nameof(options), "PriorityChannelPollMinInterval must be positive.");
+        if (options.PriorityChannelPollMaxInterval < options.PriorityChannelPollMinInterval)
+            throw new ArgumentOutOfRangeException(nameof(options), "PriorityChannelPollMaxInterval must not be less than PriorityChannelPollMinInterval.");
+        if (options.PriorityChannelPollDefaultInterval <= TimeSpan.Zero)
+            throw new ArgumentOutOfRangeException(nameof(options), "PriorityChannelPollDefaultInterval must be positive.");
     }
 
     private enum GlobalStep
@@ -2362,6 +2756,8 @@ public sealed class UpdateEngine : IAsyncDisposable
         public List<UpdateEvent> ReorderBuffer { get; } = [];
 
         public ITimer? ReorderTimer { get; set; }
+
+        public int PollTimeoutMs { get; set; }
     }
 
     private sealed class HandlerToken(CancellationTokenSource stop,

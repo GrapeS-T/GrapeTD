@@ -54,6 +54,9 @@ internal static class UpdateVectors
         await PriorityChannelPreemptsAlreadyQueuedRecoveryAsync();
         await RebaseChannelAdvancesStaleCursorAndDrainsBufferedUpdatesAsync();
         await ReorderGracePeriodAbsorbsSmallJumpsAsync();
+        await EnvelopeOrderingPreventsFalseChannelGapAsync();
+        await PriorityChannelPollsByTimeoutMsAsync();
+        await SignalPriorityChannelGapReconcilesActiveChannelAsync();
         CheckPeerStoreMinAndBounds();
     }
 
@@ -1198,6 +1201,246 @@ internal static class UpdateVectors
             "Recovery after reorder timeout must deliver missing pts 103 and buffered pts 104.");
         Require((string)(await sub.ReadAsync()).Payload == "g103", "Recovered pts 103 must be delivered first.");
         Require((string)(await sub.ReadAsync()).Payload == "g104", "Held pts 104 must be replayed after recovery.");
+    }
+
+    private static async Task EnvelopeOrderingPreventsFalseChannelGapAsync()
+    {
+        var backend = new FakeBackend
+        {
+            State = new GlobalCursors(10, 0, 0, 0),
+            ChannelDifference = (channelId, fromPts) => new ChannelDifferenceResult
+            {
+                Kind = ChannelDifferenceKind.Full,
+                NewPts = 108,
+                Final = true,
+                Envelope = Envelope(UpdateEventOf("recovered-104..108", UpdateCursor.None)),
+            },
+        };
+        await using var engine = new UpdateEngine(FastOptions, backend);
+        engine.Restore(null);
+        await engine.StartAsync();
+        var sub = engine.Subscribe();
+
+        engine.SeedChannel(50, 100);
+
+        // 1. Telegram sendMessage response order: UpdateMessageID, UpdateReadChannelInbox(pts=101, count=0), UpdateNewChannelMessage(pts=101, count=1).
+        await engine.AcceptAsync(Envelope(
+            UpdateEventOf("msgId", UpdateCursor.None),
+            UpdateEventOf("readInbox-101", UpdateCursor.ChannelPts(50, 101, 0)),
+            UpdateEventOf("newMsg-101", UpdateCursor.ChannelPts(50, 101, 1))));
+
+        Require(backend.ChannelDifferenceCalls == 0 && !engine.State.ChannelsInGap.Contains(50),
+            "UpdateReadChannelInbox before UpdateNewChannelMessage in the same envelope must not open a channel gap.");
+        Require(engine.State.ChannelPts[50] == 101, "Channel pts must advance to 101.");
+        Require(sub.PendingCount == 3, "All three events in the envelope must be delivered.");
+        Require((string)(await sub.ReadAsync()).Payload == "msgId", "Cursor-less event must keep its position.");
+        Require((string)(await sub.ReadAsync()).Payload == "newMsg-101", "pts_count > 0 event must be applied before pts_count == 0.");
+        Require((string)(await sub.ReadAsync()).Payload == "readInbox-101", "UpdateReadChannelInbox must be delivered after UpdateNewChannelMessage.");
+
+        // 2. Two UpdateNewChannelMessage events in reverse pts order within one envelope.
+        await engine.AcceptAsync(Envelope(
+            UpdateEventOf("newMsg-103", UpdateCursor.ChannelPts(50, 103, 1)),
+            UpdateEventOf("newMsg-102", UpdateCursor.ChannelPts(50, 102, 1))));
+
+        Require(backend.ChannelDifferenceCalls == 0 && !engine.State.ChannelsInGap.Contains(50),
+            "Reversed channel pts events within one envelope must not open a channel gap.");
+        Require(engine.State.ChannelPts[50] == 103, "Channel pts must advance to 103.");
+        Require((string)(await sub.ReadAsync()).Payload == "newMsg-102", "pts 102 must be delivered before pts 103.");
+        Require((string)(await sub.ReadAsync()).Payload == "newMsg-103", "pts 103 must be delivered second.");
+
+        // 3. Standalone UpdateReadChannelInbox jumping ahead must still open a gap so messages 104..108 are not skipped.
+        await engine.AcceptAsync(Envelope(
+            UpdateEventOf("readInbox-108", UpdateCursor.ChannelPts(50, 108, 0))));
+        await engine.WhenSettledAsync();
+
+        Require(backend.ChannelDifferenceCalls == 1,
+            "Standalone UpdateReadChannelInbox jumping ahead must trigger getChannelDifference.");
+        Require(engine.State.ChannelPts[50] == 108 && !engine.State.ChannelsInGap.Contains(50),
+            "Channel must recover to pts 108 after standalone UpdateReadChannelInbox gap.");
+        Require((string)(await sub.ReadAsync()).Payload == "recovered-104..108",
+            "Missed messages must be delivered by recovery.");
+        Require((string)(await sub.ReadAsync()).Payload == "readInbox-108",
+            "Buffered UpdateReadChannelInbox must be delivered after recovery.");
+    }
+
+    private static async Task PriorityChannelPollsByTimeoutMsAsync()
+    {
+        var clock = new ManualClock();
+        var calls = new List<(long ChannelId, int Pts)>();
+        var notices = new List<UpdateEngineNotice>();
+        int pollStep = 0;
+
+        var backend = new FakeBackend
+        {
+            State = new GlobalCursors(10, 0, 0, 0),
+            ChannelDifference = (channelId, fromPts) =>
+            {
+                lock (calls) calls.Add((channelId, fromPts));
+                if (channelId == 10)
+                {
+                    int step = Interlocked.Increment(ref pollStep);
+                    if (step == 1)
+                    {
+                        return new ChannelDifferenceResult
+                        {
+                            Kind = ChannelDifferenceKind.Full,
+                            NewPts = 101,
+                            Final = true,
+                            TimeoutMs = 3000,
+                            Envelope = Envelope(UpdateEventOf("polled-101", UpdateCursor.None)),
+                        };
+                    }
+                    return new ChannelDifferenceResult
+                    {
+                        Kind = ChannelDifferenceKind.Empty,
+                        NewPts = fromPts,
+                        Final = true,
+                        TimeoutMs = 1000, // Below min (2s), must clamp to 2s.
+                    };
+                }
+                return new ChannelDifferenceResult
+                {
+                    Kind = ChannelDifferenceKind.Empty,
+                    NewPts = fromPts,
+                    Final = true,
+                    TimeoutMs = 5000,
+                };
+            },
+        };
+
+        var options = new UpdateEngineOptions
+        {
+            RetryDelay = TimeSpan.Zero,
+            TimeProvider = clock,
+            EnablePriorityChannelPolling = true,
+            PriorityChannelPollDefaultInterval = TimeSpan.FromSeconds(5),
+            PriorityChannelPollMinInterval = TimeSpan.FromSeconds(2),
+            PriorityChannelPollMaxInterval = TimeSpan.FromSeconds(30),
+        };
+
+        await using var engine = new UpdateEngine(options, backend);
+        engine.Notice += n => { lock (notices) notices.Add(n); };
+        engine.Restore(null);
+        await engine.StartAsync();
+        var sub = engine.Subscribe();
+
+        engine.SeedChannel(10, 100);
+        engine.SeedChannel(20, 200);
+        engine.SetPriorityChannel(10);
+
+        // Before default 5s interval: no poll.
+        clock.Advance(TimeSpan.FromSeconds(4));
+        await engine.WhenSettledAsync();
+        Require(backend.ChannelDifferenceCalls == 0, "Priority poll must not fire before default interval.");
+
+        // At 5s: first poll fires for channel 10, delivers message and learns TimeoutMs=3000.
+        clock.Advance(TimeSpan.FromSeconds(1));
+        await engine.WhenSettledAsync();
+        Require(backend.ChannelDifferenceCalls == 1, "Priority poll must fire once default interval elapses.");
+        Require(engine.State.ChannelPts[10] == 101, "Priority poll must advance channel pts.");
+        Require((string)(await sub.ReadAsync()).Payload == "polled-101", "Priority poll must deliver new messages.");
+        lock (notices)
+            Require(!notices.Exists(n => n.Kind == UpdateNoticeKind.GapRecovered),
+                "Routine priority polling must not emit GapRecovered notices.");
+
+        // At +2s (before 3s TimeoutMs): a live update arrives for channel 10 and shifts the timer forward by 3s.
+        clock.Advance(TimeSpan.FromSeconds(2));
+        await engine.AcceptAsync(Envelope(UpdateEventOf("live-102", UpdateCursor.ChannelPts(10, 102, 1))));
+        Require((string)(await sub.ReadAsync()).Payload == "live-102", "Live event must be delivered immediately.");
+
+        clock.Advance(TimeSpan.FromSeconds(2));
+        await engine.WhenSettledAsync();
+        Require(backend.ChannelDifferenceCalls == 1, "Live channel event must reset the priority poll timer.");
+
+        // +1s more (3s after live event): second poll fires, returns Empty with TimeoutMs=1000 (clamped to 2s).
+        clock.Advance(TimeSpan.FromSeconds(1));
+        await engine.WhenSettledAsync();
+        Require(backend.ChannelDifferenceCalls == 2, "Second priority poll must fire after shifted interval.");
+        lock (calls)
+            Require(calls[1] == (10, 102), "Second poll must use the updated channel pts 102.");
+        lock (notices)
+            Require(!notices.Exists(n => n.Kind == UpdateNoticeKind.GapRecovered),
+                "Empty priority poll must not emit GapRecovered.");
+
+        // Verify min clamp of 2s: 1500ms must not trigger, +500ms must trigger third poll.
+        clock.Advance(TimeSpan.FromMilliseconds(1500));
+        await engine.WhenSettledAsync();
+        Require(backend.ChannelDifferenceCalls == 2, "Poll timeout below minimum must be clamped to PriorityChannelPollMinInterval.");
+
+        clock.Advance(TimeSpan.FromMilliseconds(500));
+        await engine.WhenSettledAsync();
+        Require(backend.ChannelDifferenceCalls == 3, "Third poll must fire once clamped minimum interval elapses.");
+
+        // Switch priority channel to 20: channel 10 must stop polling, channel 20 must start polling.
+        engine.SetPriorityChannel(20);
+        clock.Advance(TimeSpan.FromSeconds(5));
+        await engine.WhenSettledAsync();
+        Require(backend.ChannelDifferenceCalls == 4, "Newly selected priority channel 20 must be polled.");
+        lock (calls)
+            Require(calls[3] == (20, 200), "Fourth poll must target channel 20, not channel 10.");
+
+        // Clear priority channel: no further polls for any channel.
+        engine.SetPriorityChannel(null);
+        clock.Advance(TimeSpan.FromSeconds(30));
+        await engine.WhenSettledAsync();
+        Require(backend.ChannelDifferenceCalls == 4, "Clearing priority channel must stop polling completely.");
+    }
+
+    private static async Task SignalPriorityChannelGapReconcilesActiveChannelAsync()
+    {
+        var calls = new List<long>();
+        bool failChannel10 = false;
+        var backend = new FakeBackend
+        {
+            State = new GlobalCursors(10, 0, 0, 0),
+            ChannelDifference = (channelId, fromPts) =>
+            {
+                lock (calls) calls.Add(channelId);
+                if (channelId == 10 && failChannel10)
+                    throw new PeerResolutionRequiredException(channelId, "missing access hash");
+                return new ChannelDifferenceResult
+                {
+                    Kind = ChannelDifferenceKind.Empty,
+                    NewPts = fromPts + 5,
+                    Final = true,
+                };
+            },
+        };
+        var options = new UpdateEngineOptions
+        {
+            RetryDelay = TimeSpan.Zero,
+            EnablePriorityChannelPolling = false,
+        };
+        await using var engine = new UpdateEngine(options, backend);
+        engine.Restore(null);
+        await engine.StartAsync();
+
+        engine.SeedChannel(10, 50);
+        engine.SeedChannel(20, 60);
+
+        // No priority channel set: SignalPriorityChannelGap is a no-op.
+        engine.SignalPriorityChannelGap();
+        await engine.WhenSettledAsync();
+        Require(backend.ChannelDifferenceCalls == 0, "SignalPriorityChannelGap without an active priority channel must do nothing.");
+
+        // Set priority channel 10: SignalPriorityChannelGap reconciles only channel 10.
+        engine.SetPriorityChannel(10);
+        engine.SignalPriorityChannelGap();
+        await engine.WhenSettledAsync();
+        Require(backend.ChannelDifferenceCalls == 1 && engine.State.ChannelPts[10] == 55,
+            "SignalPriorityChannelGap must reconcile the active priority channel.");
+        Require(engine.State.ChannelPts[20] == 60, "Non-priority channel must not be touched.");
+
+        // If priority channel is Broken, SignalPriorityChannelGap must not retry it.
+        failChannel10 = true;
+        engine.SignalGap(10);
+        await engine.WhenSettledAsync();
+        Require(engine.State.BrokenChannels.Contains(10), "Channel 10 must be marked Broken.");
+        int callsBefore = backend.ChannelDifferenceCalls;
+        engine.SignalPriorityChannelGap();
+        await engine.WhenSettledAsync();
+        Require(backend.ChannelDifferenceCalls == callsBefore,
+            "SignalPriorityChannelGap must not reconcile a Broken priority channel.");
     }
 
     private static void CheckPeerStoreMinAndBounds()

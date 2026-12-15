@@ -36,4 +36,9 @@ public sealed class TelegramClientOptions
     /// head-of-line block interactive sends and updates.
     /// </summary>
     public bool IsolateBackgroundTraffic { get; init; } = true;
+    /// <summary>
+    /// Grace window to absorb small out-of-order <c>pts</c> arrivals across consecutive frames
+    /// before opening a gap and requesting <c>updates.getDifference</c> / <c>updates.getChannelDifference</c>.
+    /// </summary>
+    public TimeSpan ReorderGracePeriod { get; init; } = TimeSpan.FromMilliseconds(200);
 }

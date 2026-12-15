@@ -191,7 +191,10 @@ public sealed partial class RawAccountClient
     private void OnSessionGap(int dc, MtSessionGap gap)
     {
         if (dc == HomeDcId && IsAuthorizedOn(dc))
+        {
             _updates.SignalGap();
+            _updates.SignalPriorityChannelGap();
+        }
     }
 
     private void Deliver(UpdatesBase updates)

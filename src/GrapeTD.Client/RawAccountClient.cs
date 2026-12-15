@@ -32,6 +32,7 @@ public sealed partial class RawAccountClient : IAsyncDisposable
         ArgumentNullException.ThrowIfNull(options.TimeProvider);
         _ = new RpcBudget(options.TimeProvider, options.DefaultTimeout);
         ArgumentOutOfRangeException.ThrowIfLessThan(options.MaximumFloodWait, TimeSpan.Zero);
+        ArgumentOutOfRangeException.ThrowIfLessThan(options.ReorderGracePeriod, TimeSpan.Zero);
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(options.BootstrapDcId);
         ArgumentNullException.ThrowIfNull(options.SessionStore);
         _ = new RpcBudget(options.TimeProvider, options.SnapshotInterval);
@@ -62,6 +63,7 @@ public sealed partial class RawAccountClient : IAsyncDisposable
             AllowGlobalResetAfterDecodeFailure = _secretChats is null && options.AllowGlobalUpdateReset,
             ApplyChannelHistoryWindowAsync = options.ApplyChannelHistoryWindowAsync,
             CheckpointPeerLimit = options.PeerCapacity,
+            ReorderGracePeriod = options.ReorderGracePeriod,
         }, new TelegramUpdateBackend(this), _peers);
         _sessions = new AccountSessions<MtSession>(OpenSessionAsync);
         if (options.SessionKeyProtector is null)

@@ -58,7 +58,10 @@ public sealed partial class RawAccountClient
                     await session.ReconnectAsync(stop.Token).ConfigureAwait(false);
                     retryDelay = TimeSpan.Zero;
                     if (signalUpdates && IsAuthorizedOn(dcId) && dcId == HomeDcId)
+                    {
                         _updates.SignalGap();
+                        _updates.SignalPriorityChannelGap();
+                    }
                 }
                 catch (Exception error) when (!ct.IsCancellationRequested && error is IOException or InvalidDataException or
                     System.Net.Sockets.SocketException or OperationCanceledException)

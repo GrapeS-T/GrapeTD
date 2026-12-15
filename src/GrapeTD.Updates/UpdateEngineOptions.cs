@@ -57,4 +57,23 @@ public sealed class UpdateEngineOptions
     /// Maximum <c>pts - expected</c> delta eligible for <see cref="ReorderGracePeriod"/> buffering.
     /// </summary>
     public int ReorderMaxPtsDelta { get; init; } = 4;
+
+    /// <summary>
+    /// Periodically polls the active priority channel (set via <see cref="UpdateEngine.SetPriorityChannel"/>)
+    /// using <see cref="ChannelDifferenceResult.TimeoutMs"/> so messages not pushed immediately by
+    /// Telegram in active supergroups/channels are still delivered promptly.
+    /// </summary>
+    public bool EnablePriorityChannelPolling { get; init; } = true;
+
+    /// <summary>
+    /// Fallback poll interval for the priority channel when no <see cref="ChannelDifferenceResult.TimeoutMs"/>
+    /// has been observed yet or the server returned zero.
+    /// </summary>
+    public TimeSpan PriorityChannelPollDefaultInterval { get; init; } = TimeSpan.FromSeconds(5);
+
+    /// <summary>Lower bound for clamping the priority channel poll interval.</summary>
+    public TimeSpan PriorityChannelPollMinInterval { get; init; } = TimeSpan.FromSeconds(2);
+
+    /// <summary>Upper bound for clamping the priority channel poll interval.</summary>
+    public TimeSpan PriorityChannelPollMaxInterval { get; init; } = TimeSpan.FromSeconds(30);
 }

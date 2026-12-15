@@ -51,6 +51,8 @@ internal static class UpdateVectors
         await AcceptGlobalPtsAndChannelPtsAvoidGapsAsync();
         await GlobalResetAppliedOnlyOnTooLongAsync();
         await PriorityChannelBypassesDifferencePacingAsync();
+        await PriorityChannelPreemptsAlreadyQueuedRecoveryAsync();
+        await RebaseChannelAdvancesStaleCursorAndDrainsBufferedUpdatesAsync();
         await ReorderGracePeriodAbsorbsSmallJumpsAsync();
         CheckPeerStoreMinAndBounds();
     }
@@ -1026,6 +1028,112 @@ internal static class UpdateVectors
         clock.Advance(TimeSpan.FromMilliseconds(500));
         await engine.WhenSettledAsync();
         Require(engine.State.ChannelPts[3] == 10, "Non-priority channel must recover after the pacing interval elapses.");
+    }
+
+    private static async Task PriorityChannelPreemptsAlreadyQueuedRecoveryAsync()
+    {
+        var clock = new ManualClock();
+        var priorityCalled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var calledChannels = new List<long>();
+        var backend = new FakeBackend
+        {
+            State = new GlobalCursors(1, 0, 0, 0),
+            ChannelDifference = (channelId, _) =>
+            {
+                lock (calledChannels) calledChannels.Add(channelId);
+                if (channelId == 2) priorityCalled.TrySetResult();
+                return new ChannelDifferenceResult
+                {
+                    Kind = ChannelDifferenceKind.Empty,
+                    NewPts = 10,
+                    Final = true,
+                };
+            },
+        };
+        var options = new UpdateEngineOptions
+        {
+            RetryDelay = TimeSpan.Zero,
+            TimeProvider = clock,
+        };
+        await using var engine = new UpdateEngine(options, backend);
+        engine.Restore(null);
+        await engine.StartAsync();
+        engine.SeedChannel(1, 1);
+        engine.SeedChannel(2, 1);
+        engine.SeedChannel(3, 1);
+
+        // Populate _lastChannelDifference at t=0.
+        engine.SignalGap(1);
+        await engine.WhenSettledAsync();
+
+        // Both channel 3 and channel 2 enter recovery BEFORE channel 2 becomes priority: both wait in the pacing gate.
+        engine.SignalGap(3);
+        engine.SignalGap(2);
+        await Task.Delay(25);
+        lock (calledChannels)
+            Require(!calledChannels.Contains(2) && !calledChannels.Contains(3),
+                "Both non-priority channels must be queued in the pacing gate before promotion.");
+
+        // Promote channel 2 while it is already waiting in the pacing gate.
+        engine.SetPriorityChannel(2);
+        await priorityCalled.Task.WaitAsync(TimeSpan.FromSeconds(2));
+        var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(2);
+        while (engine.State.ChannelPts[2] != 10 && DateTime.UtcNow < deadline)
+            await Task.Delay(5);
+
+        Require(engine.State.ChannelPts[2] == 10, "Promoted channel must wake from the pacing gate and recover immediately.");
+        lock (calledChannels)
+            Require(!calledChannels.Contains(3), "Unpromoted channel must remain paced.");
+
+        clock.Advance(TimeSpan.FromMilliseconds(500));
+        await engine.WhenSettledAsync();
+        Require(engine.State.ChannelPts[3] == 10, "Remaining background channel must still recover after pacing elapses.");
+    }
+
+    private static async Task RebaseChannelAdvancesStaleCursorAndDrainsBufferedUpdatesAsync()
+    {
+        var clock = new ManualClock();
+        var backend = new FakeBackend
+        {
+            State = new GlobalCursors(1, 0, 0, 0),
+            ChannelDifference = (_, _) => new ChannelDifferenceResult
+            {
+                Kind = ChannelDifferenceKind.Empty,
+                NewPts = 10,
+                Final = true,
+            },
+        };
+        var options = new UpdateEngineOptions
+        {
+            RetryDelay = TimeSpan.Zero,
+            TimeProvider = clock,
+        };
+        await using var engine = new UpdateEngine(options, backend);
+        engine.Restore(null);
+        await engine.StartAsync();
+        var sub = engine.Subscribe();
+
+        // Occupy pacing timestamp at t=0 with channel 1 so channel 77 waits in the pacing gate.
+        engine.SeedChannel(1, 1);
+        engine.SignalGap(1);
+        await engine.WhenSettledAsync();
+
+        // Channel 77 starts with a stale checkpoint pts=10; a live event at pts=51 opens a gap and buffers pts=51.
+        engine.SeedChannel(77, 10);
+        await engine.AcceptAsync(Envelope(UpdateEventOf("c51", UpdateCursor.ChannelPts(77, 51, 1))));
+        Require(engine.State.ChannelsInGap.Contains(77), "Stale channel must open a gap on pts jump.");
+        Require(sub.PendingCount == 0, "Buffered live event must wait while channel is in gap.");
+
+        // Loading the latest history page reports pts=50: RebaseChannel must advance to 50, drain c51, and clear gap.
+        engine.RebaseChannel(77, 50);
+        Require(!engine.State.ChannelsInGap.Contains(77), "RebaseChannel must clear gap once buffered updates drain.");
+        Require(engine.State.ChannelPts[77] == 51, "RebaseChannel must advance through contiguous buffered events.");
+        Require(sub.PendingCount == 1, "Buffered live event c51 must be delivered immediately on rebase.");
+        Require((string)(await sub.ReadAsync()).Payload == "c51", "Delivered event must be the buffered c51.");
+
+        // RebaseChannel must never move pts backwards.
+        engine.RebaseChannel(77, 40);
+        Require(engine.State.ChannelPts[77] == 51, "RebaseChannel must not regress pts.");
     }
 
     private static async Task ReorderGracePeriodAbsorbsSmallJumpsAsync()

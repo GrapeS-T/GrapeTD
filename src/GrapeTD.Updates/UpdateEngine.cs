@@ -41,13 +41,32 @@ public sealed class UpdateEngine : IAsyncDisposable
     private static readonly TimeSpan ChannelDifferenceInterval = TimeSpan.FromMilliseconds(500);
     private long? _lastChannelDifference;
     private long _priorityChannelId;
+    private CancellationTokenSource _priorityChanged = new();
 
     /// <summary>
     /// Marks one open channel as latency-critical so its <c>updates.getChannelDifference</c> calls
-    /// bypass the background <c>ChannelDifferenceInterval</c> pacing gate. Pass <see langword="null"/> to clear.
+    /// bypass the background <c>ChannelDifferenceInterval</c> pacing gate, immediately waking any
+    /// recovery task for that channel already queued behind background channels. Pass <see langword="null"/> to clear.
     /// </summary>
-    public void SetPriorityChannel(long? channelId) =>
-        Volatile.Write(ref _priorityChannelId, channelId is > 0 ? channelId.Value : 0);
+    public void SetPriorityChannel(long? channelId)
+    {
+        var next = channelId is > 0 ? channelId.Value : 0;
+        if (Interlocked.Exchange(ref _priorityChannelId, next) == next)
+            return;
+        if (next == 0)
+            return;
+        CancellationTokenSource? previous;
+        lock (_gate)
+        {
+            if (_disposed)
+                return;
+            previous = _priorityChanged;
+            _priorityChanged = new CancellationTokenSource();
+        }
+        try { previous.Cancel(); }
+        catch (ObjectDisposedException) { }
+        finally { previous.Dispose(); }
+    }
     private readonly CancellationTokenSource _dispose = new();
     private readonly List<UpdateEngineNotice> _pendingNotices = [];
     private readonly Queue<UpdatesEnvelope> _globalBuffer = new();
@@ -444,6 +463,62 @@ public sealed class UpdateEngine : IAsyncDisposable
     }
 
     /// <summary>
+    /// Advances a channel's cursor to the <c>pts</c> reported by an authoritative latest-history page
+    /// (<c>offsetId == 0</c>), draining any buffered live updates and clearing stale gap/reset state
+    /// when the page already caught up to the live stream. Never moves <c>pts</c> backwards.
+    /// </summary>
+    public void RebaseChannel(long channelId, int pts)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegative(pts);
+        if (channelId <= 0 || pts <= 0)
+            return;
+        lock (_gate)
+        {
+            if (_disposed)
+                return;
+            if (!_channels.TryGetValue(channelId, out var channel))
+            {
+                if (TryMakeChannelRoomLocked(channelId))
+                {
+                    channel = new ChannelState(channelId) { Pts = pts, AckPts = pts };
+                    channel.AutoAck.Rebase(pts);
+                    AddChannelLocked(channel);
+                }
+                return;
+            }
+            if (channel.Pts >= pts)
+                return;
+            channel.Pts = pts;
+            channel.Broken = false;
+            channel.RequiresReset = false;
+            channel.BufferOverflow = false;
+            ClearChannelReorderLocked(channel);
+            if (!channel.AutoAck.Blocked && channel.AutoAck.Pending == 0)
+            {
+                CoverAutoAckLocked(channel.AutoAck, channel.Pts);
+                TryCommitAutoAckLocked(channel.AutoAck);
+            }
+            bool drained = DrainChannelBufferLocked(channel);
+            if (drained)
+            {
+                channel.Gap = false;
+                if (channel.EpisodeOpen)
+                {
+                    channel.EpisodeOpen = false;
+                    AddNoticeLocked(new UpdateEngineNotice(UpdateNoticeKind.GapRecovered, channelId));
+                }
+            }
+            else
+            {
+                channel.Gap = true;
+                channel.EpisodeOpen = true;
+                EnsureChannelRecoveryLocked(channelId);
+            }
+        }
+        FlushNotices();
+    }
+
+    /// <summary>
     /// Advances global <c>pts</c> from an RPC result such as <c>messages.affectedMessages</c> or
     /// <c>messages.affectedHistory</c> that does not emit an echo update on the calling session.
     /// </summary>
@@ -668,6 +743,8 @@ public sealed class UpdateEngine : IAsyncDisposable
             _pendingNotices.Clear();
         }
         await _dispose.CancelAsync().ConfigureAwait(false);
+        try { _priorityChanged.Cancel(); }
+        catch (ObjectDisposedException) { }
         try
         {
             // A backend that ignores cancellation must not hang shutdown; recovery state stays in
@@ -680,6 +757,7 @@ public sealed class UpdateEngine : IAsyncDisposable
         }
         foreach (var subscription in subscriptions)
             await subscription.DisposeAsync().ConfigureAwait(false);
+        _priorityChanged.Dispose();
         _dispose.Dispose();
     }
 
@@ -1588,21 +1666,41 @@ public sealed class UpdateEngine : IAsyncDisposable
     private async ValueTask<ChannelDifferenceResult> ReadChannelDifferenceAsync(long channelId, int pts,
         CancellationToken token)
     {
-        if (channelId != Volatile.Read(ref _priorityChannelId))
+        while (channelId != Volatile.Read(ref _priorityChannelId))
         {
-            await _channelDifferenceGate.WaitAsync(token).ConfigureAwait(false);
+            CancellationToken priorityToken;
+            lock (_gate)
+            {
+                if (_disposed)
+                    throw new OperationCanceledException(token);
+                priorityToken = _priorityChanged.Token;
+            }
+            using var wait = CancellationTokenSource.CreateLinkedTokenSource(token, priorityToken);
+            bool acquired = false;
             try
             {
+                await _channelDifferenceGate.WaitAsync(wait.Token).ConfigureAwait(false);
+                acquired = true;
                 var clock = _options.TimeProvider;
                 if (_lastChannelDifference is { } last)
                 {
                     var delay = ChannelDifferenceInterval - clock.GetElapsedTime(last);
                     if (delay > TimeSpan.Zero)
-                        await Task.Delay(delay, clock, token).ConfigureAwait(false);
+                        await Task.Delay(delay, clock, wait.Token).ConfigureAwait(false);
                 }
                 _lastChannelDifference = clock.GetTimestamp();
+                break;
             }
-            finally { _channelDifferenceGate.Release(); }
+            catch (OperationCanceledException) when (!token.IsCancellationRequested && priorityToken.IsCancellationRequested)
+            {
+                // Priority channel changed: re-check immediately so a newly promoted channel skips
+                // the background pacing queue instead of waiting behind other channels.
+            }
+            finally
+            {
+                if (acquired)
+                    _channelDifferenceGate.Release();
+            }
         }
 
         return await _backend.GetChannelDifferenceAsync(channelId, pts, _options.DifferenceSliceLimit, token)
@@ -1669,7 +1767,7 @@ public sealed class UpdateEngine : IAsyncDisposable
                 bool stalled = false;
                 lock (_gate)
                 {
-                    if (!_channels.TryGetValue(channelId, out var channel))
+                    if (!_channels.TryGetValue(channelId, out var channel) || !channel.Gap)
                         return;
                     if (channel.BufferOverflow)
                     {

@@ -1,4 +1,6 @@
+using System.Buffers;
 using System.Diagnostics;
+using System.Security.Cryptography;
 using System.Threading.Channels;
 
 namespace GrapeTD.MtProto;
@@ -80,16 +82,40 @@ internal enum OutboundKind
     StateInfo,
 }
 
-/// <summary>One encrypted frame on its way to the writer.</summary>
-internal sealed class OutboundEnvelope(long generation, byte[] payload, OutboundKind kind, PendingCall? call)
+/// <summary>Rented buffer from <see cref="ArrayPool{T}.Shared"/> carrying an encrypted MTProto frame.</summary>
+internal readonly struct RentedPayload(byte[] buffer, int length)
 {
+    internal byte[] Buffer { get; } = buffer;
+
+    internal int Length { get; } = length;
+
+    internal void Return()
+    {
+        if (Buffer is null)
+            return;
+        CryptographicOperations.ZeroMemory(Buffer.AsSpan(0, Length));
+        ArrayPool<byte>.Shared.Return(Buffer);
+    }
+}
+
+/// <summary>One encrypted frame on its way to the writer.</summary>
+internal sealed class OutboundEnvelope(long generation, RentedPayload payload, OutboundKind kind, PendingCall? call)
+{
+    private int _returned;
+
     internal long Generation { get; } = generation;
 
-    internal byte[] Payload { get; } = payload;
+    internal ReadOnlyMemory<byte> Payload => payload.Buffer.AsMemory(0, payload.Length);
 
     internal OutboundKind Kind { get; } = kind;
 
     internal PendingCall? Call { get; } = call;
+
+    internal void Return()
+    {
+        if (Interlocked.Exchange(ref _returned, 1) == 0)
+            payload.Return();
+    }
 }
 
 /// <summary>The immutable current-link view the actor publishes to the reader and writer loops.</summary>

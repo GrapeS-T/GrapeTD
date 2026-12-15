@@ -53,6 +53,40 @@ public static class CryptoVectors
         using (var aes = CreateAes(key))
             RequireThrows<ArgumentException>(() => AesIge.Encrypt(aes, plaintext.AsSpan(1), ciphertext, iv),
                 "AES-IGE accepted a non-block-aligned input.");
+
+        // Hardware path vs software reference across multiple block sizes.
+        foreach (int len in new[] { 16, 32, 48, 256, 1024 })
+        {
+            byte[] src = new byte[len];
+            for (int i = 0; i < len; i++)
+                src[i] = (byte)(i * 31 + 17);
+            byte[] hwEnc = new byte[len];
+            byte[] swEnc = new byte[len];
+            byte[] hwDec = new byte[len];
+            byte[] swDec = new byte[len];
+
+            AesIge.Encrypt(key, src, hwEnc, iv);
+            using (var aes = CreateAes(key))
+                AesIge.EncryptSoftware(aes, src, swEnc, iv);
+            Require(hwEnc.AsSpan().SequenceEqual(swEnc), $"AES-IGE hardware encrypt diverged from software at {len} bytes.");
+
+            AesIge.Decrypt(key, hwEnc, hwDec, iv);
+            using (var aes = CreateAes(key))
+                AesIge.DecryptSoftware(aes, swEnc, swDec, iv);
+            Require(hwDec.AsSpan().SequenceEqual(src) && hwDec.AsSpan().SequenceEqual(swDec),
+                $"AES-IGE hardware decrypt diverged from software at {len} bytes.");
+        }
+
+        // Verify portable AES-256 key schedule (used by ARM64 path) matches x86 AES-NI KeygenAssist.
+        if (System.Runtime.Intrinsics.X86.Aes.IsSupported && System.Runtime.Intrinsics.X86.Sse2.IsSupported)
+        {
+            Span<System.Runtime.Intrinsics.Vector128<byte>> x86Rk = stackalloc System.Runtime.Intrinsics.Vector128<byte>[15];
+            Span<System.Runtime.Intrinsics.Vector128<byte>> portableRk = stackalloc System.Runtime.Intrinsics.Vector128<byte>[15];
+            AesIge.ExpandEncryptKeys(key, x86Rk);
+            AesIge.ExpandEncryptKeysPortable(key, portableRk);
+            for (int i = 0; i < 15; i++)
+                Require(x86Rk[i] == portableRk[i], $"Portable AES-256 round key {i} diverged from AES-NI.");
+        }
     }
 
     private static void CheckMessageCipher()
@@ -97,6 +131,39 @@ public static class CryptoVectors
 
         RequireThrows<InvalidDataException>(() => cipher.Decrypt(payload.AsSpan(0, payload.Length - 1)),
             "Truncated MTProto payload was accepted.");
+
+        // Span overloads: verify bit-exact behavior and >= 70% heap allocation reduction over 1000x 256-byte messages.
+        Span<byte> spanPlain = new byte[MessageCipher.GetDecryptedLength(payload.Length)];
+        int decLen = cipher.Decrypt(payload, spanPlain);
+        Require(decLen == expectedPlain.Length && spanPlain[..decLen].SequenceEqual(expectedPlain),
+            "Span MessageCipher.Decrypt did not match published vector.");
+
+        byte[] sampleClear = new byte[256];
+        for (int i = 0; i < sampleClear.Length; i++)
+            sampleClear[i] = (byte)(i * 13 + 5);
+        byte[] encBuf = new byte[MessageCipher.GetEncryptedLength(sampleClear.Length)];
+        byte[] decBuf = new byte[MessageCipher.GetDecryptedLength(encBuf.Length)];
+
+        // Warmup both paths.
+        _ = cipher.Encrypt(sampleClear);
+        _ = cipher.Encrypt(sampleClear, encBuf);
+        _ = cipher.Decrypt(payload, spanPlain);
+
+        long allocBeforeArray = GC.GetAllocatedBytesForCurrentThread();
+        for (int i = 0; i < 1000; i++)
+            _ = cipher.Encrypt(sampleClear);
+        long arrayBytes = GC.GetAllocatedBytesForCurrentThread() - allocBeforeArray;
+
+        long allocBeforeSpan = GC.GetAllocatedBytesForCurrentThread();
+        for (int i = 0; i < 1000; i++)
+        {
+            int written = cipher.Encrypt(sampleClear, encBuf);
+            Require(written == encBuf.Length, "Span Encrypt returned unexpected length.");
+        }
+        long spanBytes = GC.GetAllocatedBytesForCurrentThread() - allocBeforeSpan;
+
+        Require(arrayBytes > 0 && spanBytes <= arrayBytes * 3 / 10,
+            $"Span MessageCipher.Encrypt did not reduce allocations by >= 70% (array={arrayBytes}, span={spanBytes}).");
     }
 
     private static void CheckDhValidation()

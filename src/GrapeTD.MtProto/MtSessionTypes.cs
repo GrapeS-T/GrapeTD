@@ -220,6 +220,18 @@ public sealed class MtSessionOptions
     /// <summary>Receives session discontinuities; invoked outside the actor.</summary>
     public Action<MtSessionGap>? GapHandler { get; init; }
 
+    /// <summary>
+    /// Optional window to coalesce <c>msgs_ack</c> frames and piggyback them onto the next outgoing
+    /// RPC inside a <c>msg_container</c>. Defaults to <see cref="TimeSpan.Zero"/> (immediate ACK).
+    /// </summary>
+    public TimeSpan AckCoalescingDelay { get; init; } = TimeSpan.Zero;
+
+    /// <summary>
+    /// Maximum unacknowledged server message IDs buffered before flushing <c>msgs_ack</c> immediately
+    /// when <see cref="AckCoalescingDelay"/> is positive.
+    /// </summary>
+    public int AckFlushThreshold { get; init; } = 16;
+
     internal ReadOnlySpan<byte> AuthKey => _authKey;
 
     internal long ServerSalt { get; }
@@ -262,6 +274,12 @@ public sealed class MtSessionOptions
         if (LateResultRetention < TimeSpan.Zero)
             throw new ArgumentOutOfRangeException(nameof(LateResultRetention), LateResultRetention,
                 "The late-result retention cannot be negative.");
+        if (AckCoalescingDelay < TimeSpan.Zero)
+            throw new ArgumentOutOfRangeException(nameof(AckCoalescingDelay), AckCoalescingDelay,
+                "The ACK coalescing delay cannot be negative.");
+        if (AckFlushThreshold < 1)
+            throw new ArgumentOutOfRangeException(nameof(AckFlushThreshold), AckFlushThreshold,
+                "The ACK flush threshold must be at least 1.");
         if (SessionIdOverride is 0)
             throw new ArgumentOutOfRangeException(nameof(SessionIdOverride), SessionIdOverride,
                 "A session id of zero is not usable.");

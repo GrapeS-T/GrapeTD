@@ -45,4 +45,16 @@ public sealed class UpdateEngineOptions
 
     /// <summary>Clock for retry delays; defaults to <see cref="TimeProvider.System"/>.</summary>
     public TimeProvider TimeProvider { get; init; } = TimeProvider.System;
+
+    /// <summary>
+    /// Optional grace window to hold small out-of-order <c>pts</c> jumps before opening a gap and
+    /// requesting <c>updates.getDifference</c> / <c>updates.getChannelDifference</c>.
+    /// Defaults to <see cref="TimeSpan.Zero"/> (immediate gap).
+    /// </summary>
+    public TimeSpan ReorderGracePeriod { get; init; } = TimeSpan.Zero;
+
+    /// <summary>
+    /// Maximum <c>pts - expected</c> delta eligible for <see cref="ReorderGracePeriod"/> buffering.
+    /// </summary>
+    public int ReorderMaxPtsDelta { get; init; } = 4;
 }

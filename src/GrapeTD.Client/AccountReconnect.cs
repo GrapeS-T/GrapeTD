@@ -20,15 +20,35 @@ public sealed partial class RawAccountClient
 
     private async Task RunReconnectAsync(int dcId, MtSession session, bool signalUpdates, CancellationToken ct)
     {
+        using var wake = new SemaphoreSlim(0, 1);
+        void OnDetached()
+        {
+            try
+            {
+                if (wake.CurrentCount == 0)
+                    wake.Release();
+            }
+            catch (ObjectDisposedException) { }
+            catch (SemaphoreFullException) { }
+        }
+
+        session.LinkDetached += OnDetached;
         try
         {
-            var delay = TimeSpan.FromMilliseconds(250);
-            while (true)
+            var retryDelay = TimeSpan.Zero;
+            while (!ct.IsCancellationRequested)
             {
-                await Task.Delay(delay, _options.TimeProvider, ct).ConfigureAwait(false);
                 if (session.IsConnected)
                 {
-                    delay = TimeSpan.FromMilliseconds(250);
+                    retryDelay = TimeSpan.Zero;
+                    await wake.WaitAsync(ct).ConfigureAwait(false);
+                    continue;
+                }
+                if (retryDelay > TimeSpan.Zero)
+                    await Task.Delay(retryDelay, _options.TimeProvider, ct).ConfigureAwait(false);
+                if (session.IsConnected)
+                {
+                    retryDelay = TimeSpan.Zero;
                     continue;
                 }
                 try
@@ -36,19 +56,25 @@ public sealed partial class RawAccountClient
                     using var deadline = new CancellationTokenSource(_options.DefaultTimeout, _options.TimeProvider);
                     using var stop = CancellationTokenSource.CreateLinkedTokenSource(ct, deadline.Token);
                     await session.ReconnectAsync(stop.Token).ConfigureAwait(false);
-                    delay = TimeSpan.FromMilliseconds(250);
+                    retryDelay = TimeSpan.Zero;
                     if (signalUpdates && IsAuthorizedOn(dcId) && dcId == HomeDcId)
                         _updates.SignalGap();
                 }
                 catch (Exception error) when (!ct.IsCancellationRequested && error is IOException or InvalidDataException or
                     System.Net.Sockets.SocketException or OperationCanceledException)
                 {
-                    delay = TimeSpan.FromMilliseconds(Math.Min(delay.TotalMilliseconds * 2, 5000));
+                    retryDelay = retryDelay == TimeSpan.Zero
+                        ? TimeSpan.FromMilliseconds(250)
+                        : TimeSpan.FromMilliseconds(Math.Min(retryDelay.TotalMilliseconds * 2, 5000));
                 }
             }
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
         catch (ObjectDisposedException) { }
+        finally
+        {
+            session.LinkDetached -= OnDetached;
+        }
     }
 
     private async Task StopReconnectAsync()

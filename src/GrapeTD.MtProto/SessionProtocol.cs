@@ -1,7 +1,9 @@
+using System.Buffers;
 using System.Buffers.Binary;
 using System.Security.Cryptography;
 using System.Diagnostics;
 using System.Runtime.InteropServices;
+using GrapeTD.Crypto;
 using GrapeTD.MtProto.Schema;
 using GrapeTD.Tl;
 
@@ -24,6 +26,7 @@ public sealed partial class MtSession
     private readonly HashSet<long> _seenIds = [];
     private readonly Queue<long> _seenOrder = new();
     private readonly List<long> _acks = [];
+    private long? _oldestAckTimestamp;
     private readonly Dictionary<long, long[]> _stateRequests = [];
     private readonly Queue<long> _stateRequestOrder = new();
 
@@ -75,7 +78,7 @@ public sealed partial class MtSession
 
         call.Activity?.SetTag("mtproto.session_id", _sessionId);
         _calls.Add(call);
-        _sendQueue.Add(call);
+        EnqueueCall(call);
         if (Volatile.Read(ref call.CancelRequested) != 0)
         {
             FailNotSent(call, "the caller canceled before the request was handed to the writer");
@@ -100,22 +103,71 @@ public sealed partial class MtSession
         ApplyCancellations();
         ApplyDeadlines();
         EvictLateResults();
+        FlushDueAcks();
         SendKeepAlive();
         FlushSends();
         return true;
     }
+
+    private void EnqueueCall(PendingCall call)
+    {
+        if (IsHighPriorityMethod(call.Method))
+        {
+            int index = 0;
+            while (index < _sendQueue.Count && IsHighPriorityMethod(_sendQueue[index].Method))
+                index++;
+            _sendQueue.Insert(index, call);
+        }
+        else
+        {
+            _sendQueue.Add(call);
+        }
+    }
+
+    private static bool IsHighPriorityMethod(string method) => method is
+        "messages.sendMessage" or "messages.sendMedia" or "messages.sendMultiMedia" or
+        "messages.editMessage" or "messages.forwardMessages" or
+        "updates.getDifference" or "updates.getChannelDifference";
 
     private void SendKeepAlive()
     {
         if (Volatile.Read(ref _linkSnapshot) is null)
             return;
         long now = _options.TimeProvider.GetTimestamp();
-        if (_lastPingAt != 0 && _options.TimeProvider.GetElapsedTime(_lastPingAt, now) < PingInterval)
+        if (_hasPendingPing && _options.TimeProvider.GetElapsedTime(_pendingPingSentAt, now) >= EffectivePongTimeout())
+        {
+            using var loss = LinkEvents.StartActivity("lost");
+            loss?.SetTag("failure", "PongTimeout");
+            loss?.SetTag("generation", Volatile.Read(ref _linkGeneration));
+            DetachLink();
+            return;
+        }
+        if (_hasLastPing && _options.TimeProvider.GetElapsedTime(_lastPingAt, now) < PingInterval)
             return;
         _lastPingAt = now;
-        byte[] body = SessionService.WritePingDelayDisconnect(Random.Shared.NextInt64(), PingDisconnectDelay);
+        _hasLastPing = true;
+        _pendingPingSentAt = now;
+        _hasPendingPing = true;
+        long pingId = Random.Shared.NextInt64();
+        _pendingPingId = pingId;
+        _pendingPingRttAt = now;
+        _hasPendingPingRtt = true;
+        byte[] body = SessionService.WritePingDelayDisconnect(pingId, PingDisconnectDelay);
         EnqueueControl(EncryptMessage(NextMessageId(contentRelated: false, out int seqNo), seqNo, body),
             OutboundKind.StateRequest);
+    }
+
+    private TimeSpan EffectivePongTimeout()
+    {
+        long ticks = Volatile.Read(ref _smoothedRttTicks);
+        if (ticks < 0)
+            return PongTimeout;
+        long scaled = ticks * 6;
+        if (scaled < MinPongTimeout.Ticks)
+            return MinPongTimeout;
+        if (scaled > MaxPongTimeout.Ticks)
+            return MaxPongTimeout;
+        return TimeSpan.FromTicks(scaled);
     }
 
     private bool OnWriteCompleted(WriteCompletedCommand command)
@@ -138,12 +190,22 @@ public sealed partial class MtSession
 
     private static readonly ActivitySource LinkEvents = new("GrapeTD.MtProto.Link");
 
-    // The server drops a link that never pings, and a dropped link silently stops the update
-    // stream until the next write fails. Keep the link alive well inside that window and tell the
-    // server how long it may hold the link after the last frame.
-    private static readonly TimeSpan PingInterval = TimeSpan.FromSeconds(60);
-    private const int PingDisconnectDelay = 75;
+    // The server drops a link that never pings, and a half-open NAT/VPN/proxy socket can silently
+    // stop delivering updates until a write fails. Probe with ping_delay_disconnect and detach if
+    // no inbound frame arrives within PongTimeout.
+    private static readonly TimeSpan PingInterval = TimeSpan.FromSeconds(45);
+    private static readonly TimeSpan PongTimeout = TimeSpan.FromSeconds(10);
+    private static readonly TimeSpan MinPongTimeout = TimeSpan.FromSeconds(6);
+    private static readonly TimeSpan MaxPongTimeout = TimeSpan.FromSeconds(15);
+    private const int PingDisconnectDelay = 60;
     private long _lastPingAt;
+    private bool _hasLastPing;
+    private long _pendingPingSentAt;
+    private bool _hasPendingPing;
+    private long _pendingPingId;
+    private long _pendingPingRttAt;
+    private bool _hasPendingPingRtt;
+    private long _smoothedRttTicks = -1;
 
     private bool OnLinkFailed(LinkFailedCommand command)
     {
@@ -177,6 +239,10 @@ public sealed partial class MtSession
         using var attach = LinkEvents.StartActivity("attached");
         attach?.SetTag("generation", generation);
         _lastPingAt = 0;
+        _hasLastPing = false;
+        _pendingPingSentAt = 0;
+        _hasPendingPing = false;
+        _hasPendingPingRtt = false;
         _ = RunReaderAsync(snapshot);
         SendStateRequests();
         FlushSends();
@@ -188,7 +254,7 @@ public sealed partial class MtSession
     {
         DetachLink();
         foreach (OutboundEnvelope envelope in _pendingControl)
-            CryptographicOperations.ZeroMemory(envelope.Payload);
+            envelope.Return();
         _pendingControl.Clear();
         _sendQueue.Clear();
         _outbox.Writer.TryComplete();
@@ -201,7 +267,6 @@ public sealed partial class MtSession
     private void DetachLink()
     {
         LinkSnapshot? snapshot = Interlocked.Exchange(ref _linkSnapshot, null);
-        Volatile.Write(ref _connected, 0);
         snapshot?.Link.Dispose();
         CancellationTokenSource? lifetime = _linkLifetime;
         _linkLifetime = null;
@@ -218,9 +283,19 @@ public sealed partial class MtSession
         }
 
         foreach (OutboundEnvelope envelope in _pendingControl)
-            CryptographicOperations.ZeroMemory(envelope.Payload);
+            envelope.Return();
         _pendingControl.Clear();
         _acks.Clear();
+        _oldestAckTimestamp = null;
+        _pendingPingSentAt = 0;
+        _hasPendingPing = false;
+        _hasPendingPingRtt = false;
+        Volatile.Write(ref _connected, 0);
+        if (snapshot is not null)
+        {
+            try { LinkDetached?.Invoke(); }
+            catch { }
+        }
     }
 
     private void PublishAuthState()
@@ -298,7 +373,7 @@ public sealed partial class MtSession
 
             if (!_outbox.Writer.TryWrite(envelope))
             {
-                CryptographicOperations.ZeroMemory(envelope.Payload);
+                envelope.Return();
                 return;
             }
 
@@ -321,12 +396,12 @@ public sealed partial class MtSession
         }
     }
 
-    private void EnqueueControl(byte[] payload, OutboundKind kind)
+    private void EnqueueControl(RentedPayload payload, OutboundKind kind)
     {
         LinkSnapshot? snapshot = Volatile.Read(ref _linkSnapshot);
         if (snapshot is null)
         {
-            CryptographicOperations.ZeroMemory(payload);
+            payload.Return();
             return;
         }
 
@@ -339,7 +414,7 @@ public sealed partial class MtSession
             // The writer has been stalled for a whole control backlog. Dropping service frames
             // would silently break ACK and state service, so the link is closed instead and the
             // reconnect re-establishes the session through msgs_state_req.
-            CryptographicOperations.ZeroMemory(payload);
+            envelope.Return();
             DetachLink();
             return;
         }
@@ -354,8 +429,22 @@ public sealed partial class MtSession
             int count = Math.Min(_acks.Count, MaxAckBatch);
             byte[] body = ServiceCodec.WriteAck(CollectionsMarshal.AsSpan(_acks).Slice(0, count));
             _acks.RemoveRange(0, count);
-            byte[] payload = EncryptMessage(NextMessageId(contentRelated: false, out int seqNo), seqNo, body);
+            RentedPayload payload = EncryptMessage(NextMessageId(contentRelated: false, out int seqNo), seqNo, body);
             EnqueueControl(payload, OutboundKind.Ack);
+        }
+
+        _oldestAckTimestamp = null;
+    }
+
+    private void FlushDueAcks()
+    {
+        if (_acks.Count == 0)
+            return;
+        if (_options.AckCoalescingDelay == TimeSpan.Zero ||
+            _acks.Count >= _options.AckFlushThreshold ||
+            (_oldestAckTimestamp is { } ts && _options.TimeProvider.GetElapsedTime(ts) >= _options.AckCoalescingDelay))
+        {
+            FlushAcks();
         }
     }
 
@@ -378,26 +467,54 @@ public sealed partial class MtSession
 
         _callsByMessageId[innerId] = call;
 
-        byte[] payload;
-        if (call.ForceContainer)
+        RentedPayload payload = default;
+        bool piggybackAcks = _options.AckCoalescingDelay > TimeSpan.Zero && _acks.Count > 0 && call.NextOuterMessageId == 0;
+        if (piggybackAcks)
         {
-            if (call.OuterMessageId != 0)
-                _callsByOuterId.Remove(call.OuterMessageId);
-            // A msg_container itself is never content-related; only the messages inside it are.
-            // A clock correction may have reserved the id so it is proven to sit above the inner
-            // message and inside the accepted window; it stays reserved until the write succeeds.
-            long outerId = call.NextOuterMessageId;
-            if (outerId == 0)
-                outerId = NextMessageId();
-            int outerSeqNo = AllocateSeqNo(contentRelated: false);
-            call.OuterMessageId = outerId;
-            _callsByOuterId[outerId] = call;
-            payload = EncryptContainer(call, outerId, outerSeqNo);
+            int ackCount = Math.Min(_acks.Count, MaxAckBatch);
+            byte[] ackBody = ServiceCodec.WriteAck(CollectionsMarshal.AsSpan(_acks).Slice(0, ackCount));
+            int containerBodyLength = checked(4 + 4 + (8 + 4 + 4 + call.Query.Length) + (8 + 4 + 4 + ackBody.Length));
+            if (MessageHeaderLength + containerBodyLength + MaxPadding + ExternalHeaderLength <= _options.MaxFrameBytes)
+            {
+                if (call.OuterMessageId != 0)
+                    _callsByOuterId.Remove(call.OuterMessageId);
+                long ackId = NextMessageId(contentRelated: false, out int ackSeqNo);
+                long outerId = NextMessageId();
+                int outerSeqNo = AllocateSeqNo(contentRelated: false);
+                call.OuterMessageId = outerId;
+                _callsByOuterId[outerId] = call;
+                payload = EncryptContainerWithAck(call, ackId, ackSeqNo, ackBody, outerId, outerSeqNo);
+                _acks.RemoveRange(0, ackCount);
+                _oldestAckTimestamp = _acks.Count == 0 ? null : _options.TimeProvider.GetTimestamp();
+            }
+            else
+            {
+                piggybackAcks = false;
+            }
         }
-        else
+
+        if (!piggybackAcks)
         {
-            call.OuterMessageId = innerId;
-            payload = EncryptMessage(innerId, seqNo, call.Query);
+            if (call.ForceContainer)
+            {
+                if (call.OuterMessageId != 0)
+                    _callsByOuterId.Remove(call.OuterMessageId);
+                // A msg_container itself is never content-related; only the messages inside it are.
+                // A clock correction may have reserved the id so it is proven to sit above the inner
+                // message and inside the accepted window; it stays reserved until the write succeeds.
+                long outerId = call.NextOuterMessageId;
+                if (outerId == 0)
+                    outerId = NextMessageId();
+                int outerSeqNo = AllocateSeqNo(contentRelated: false);
+                call.OuterMessageId = outerId;
+                _callsByOuterId[outerId] = call;
+                payload = EncryptContainer(call, outerId, outerSeqNo);
+            }
+            else
+            {
+                call.OuterMessageId = innerId;
+                payload = EncryptMessage(innerId, seqNo, call.Query);
+            }
         }
 
         call.Activity?.SetTag("mtproto.req_msg_id", innerId);
@@ -406,16 +523,20 @@ public sealed partial class MtSession
         return new OutboundEnvelope(generation, payload, OutboundKind.Call, call);
     }
 
-    private byte[] EncryptMessage(long messageId, int seqNo, ReadOnlySpan<byte> body)
+    private RentedPayload EncryptMessage(long messageId, int seqNo, ReadOnlySpan<byte> body)
     {
         int clearLength = MessageHeaderLength + body.Length;
         if (clearLength + MaxPadding + ExternalHeaderLength > _options.MaxFrameBytes)
             throw new InvalidDataException("The encrypted message would exceed the frame budget.");
 
-        byte[] clear = new byte[clearLength];
+        byte[] clear = ArrayPool<byte>.Shared.Rent(clearLength);
+        int encryptedLength = MessageCipher.GetEncryptedLength(clearLength);
+        byte[] output = ArrayPool<byte>.Shared.Rent(encryptedLength);
+        bool succeeded = false;
         try
         {
-            var writer = new TlWriter(clear);
+            Span<byte> clearSpan = clear.AsSpan(0, clearLength);
+            var writer = new TlWriter(clearSpan);
             writer.WriteInt64(_salt);
             writer.WriteInt64(_sessionId);
             writer.WriteInt64(messageId);
@@ -424,21 +545,30 @@ public sealed partial class MtSession
             writer.WriteRaw(body);
             if (writer.Written != clearLength)
                 throw new InvalidOperationException("TL writer size mismatch for an MTProto message.");
-            return _cipher.Encrypt(clear);
+            int written = _cipher.Encrypt(clearSpan, output.AsSpan(0, encryptedLength));
+            succeeded = true;
+            return new RentedPayload(output, written);
         }
         finally
         {
-            CryptographicOperations.ZeroMemory(clear);
+            CryptographicOperations.ZeroMemory(clear.AsSpan(0, clearLength));
+            ArrayPool<byte>.Shared.Return(clear);
+            if (!succeeded)
+            {
+                CryptographicOperations.ZeroMemory(output.AsSpan(0, encryptedLength));
+                ArrayPool<byte>.Shared.Return(output);
+            }
         }
     }
 
-    private byte[] EncryptContainer(PendingCall call, long outerId, int outerSeqNo)
+    private RentedPayload EncryptContainer(PendingCall call, long outerId, int outerSeqNo)
     {
         int bodyLength = checked(4 + 4 + 8 + 4 + 4 + call.Query.Length);
-        byte[] body = new byte[bodyLength];
+        byte[] body = ArrayPool<byte>.Shared.Rent(bodyLength);
         try
         {
-            var writer = new TlWriter(body);
+            Span<byte> bodySpan = body.AsSpan(0, bodyLength);
+            var writer = new TlWriter(bodySpan);
             writer.WriteUInt32(SessionService.ContainerId);
             writer.WriteInt32(1);
             writer.WriteInt64(call.RequestMessageId);
@@ -447,11 +577,42 @@ public sealed partial class MtSession
             writer.WriteRaw(call.Query);
             if (writer.Written != bodyLength)
                 throw new InvalidOperationException("TL writer size mismatch for a msg_container.");
-            return EncryptMessage(outerId, outerSeqNo, body);
+            return EncryptMessage(outerId, outerSeqNo, bodySpan);
         }
         finally
         {
-            CryptographicOperations.ZeroMemory(body);
+            CryptographicOperations.ZeroMemory(body.AsSpan(0, bodyLength));
+            ArrayPool<byte>.Shared.Return(body);
+        }
+    }
+
+    private RentedPayload EncryptContainerWithAck(PendingCall call, long ackId, int ackSeqNo, ReadOnlySpan<byte> ackBody,
+        long outerId, int outerSeqNo)
+    {
+        int bodyLength = checked(4 + 4 + (8 + 4 + 4 + call.Query.Length) + (8 + 4 + 4 + ackBody.Length));
+        byte[] body = ArrayPool<byte>.Shared.Rent(bodyLength);
+        try
+        {
+            Span<byte> bodySpan = body.AsSpan(0, bodyLength);
+            var writer = new TlWriter(bodySpan);
+            writer.WriteUInt32(SessionService.ContainerId);
+            writer.WriteInt32(2);
+            writer.WriteInt64(call.RequestMessageId);
+            writer.WriteInt32(call.SeqNo);
+            writer.WriteInt32(call.Query.Length);
+            writer.WriteRaw(call.Query);
+            writer.WriteInt64(ackId);
+            writer.WriteInt32(ackSeqNo);
+            writer.WriteInt32(ackBody.Length);
+            writer.WriteRaw(ackBody);
+            if (writer.Written != bodyLength)
+                throw new InvalidOperationException("TL writer size mismatch for a msg_container with msgs_ack.");
+            return EncryptMessage(outerId, outerSeqNo, bodySpan);
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(body.AsSpan(0, bodyLength));
+            ArrayPool<byte>.Shared.Return(body);
         }
     }
 
@@ -604,7 +765,7 @@ public sealed partial class MtSession
         {
             long[] ids = pending.GetRange(offset, Math.Min(batchSize, pending.Count - offset)).ToArray();
             long requestId = NextMessageId(contentRelated: false, out int seqNo);
-            byte[] payload = EncryptMessage(requestId, seqNo, SessionService.WriteMsgsStateReq(ids));
+            RentedPayload payload = EncryptMessage(requestId, seqNo, SessionService.WriteMsgsStateReq(ids));
             _stateRequests[requestId] = ids;
             _stateRequestOrder.Enqueue(requestId);
             while (_stateRequestOrder.Count > MaxStateRequestBatches)
@@ -626,14 +787,20 @@ public sealed partial class MtSession
         ReadOnlyMemory<byte> memory = command.Frame.Memory;
         try
         {
-            byte[] plaintext = _cipher.Decrypt(memory.Span);
+            int plaintextLength = MessageCipher.GetDecryptedLength(memory.Length);
+            byte[] plaintext = ArrayPool<byte>.Shared.Rent(plaintextLength);
             try
             {
-                ProcessPlaintext(plaintext);
+                Span<byte> plainSpan = plaintext.AsSpan(0, plaintextLength);
+                _cipher.Decrypt(memory.Span, plainSpan);
+                _hasPendingPing = false;
+                _pendingPingSentAt = 0;
+                ProcessPlaintext(plainSpan);
             }
             finally
             {
-                CryptographicOperations.ZeroMemory(plaintext);
+                CryptographicOperations.ZeroMemory(plaintext.AsSpan(0, plaintextLength));
+                ArrayPool<byte>.Shared.Return(plaintext);
             }
         }
         catch (Exception error) when (error is InvalidDataException or CryptographicException)
@@ -646,7 +813,8 @@ public sealed partial class MtSession
             command.Frame.Dispose();
         }
 
-        FlushAcks();
+        if (_options.AckCoalescingDelay == TimeSpan.Zero || _acks.Count >= _options.AckFlushThreshold)
+            FlushAcks();
         FlushSends();
         return true;
     }
@@ -730,7 +898,11 @@ public sealed partial class MtSession
     private void Ack(long messageId)
     {
         if (_acks.Count < MaxSeenMessages)
+        {
+            if (_acks.Count == 0)
+                _oldestAckTimestamp = _options.TimeProvider.GetTimestamp();
             _acks.Add(messageId);
+        }
     }
 
     private void ParsePayload(long messageId, int seqNo, ReadOnlySpan<byte> body, bool allowContainer, int gzipDepth)
@@ -770,9 +942,11 @@ public sealed partial class MtSession
             case SessionService.MsgResendReqId:
                 OnResendRequest(body);
                 return;
+            case SessionService.PongId:
+                OnPong(body);
+                return;
             case SessionService.MsgDetailedInfoId:
             case SessionService.MsgNewDetailedInfoId:
-            case SessionService.PongId:
             case SessionService.FutureSaltsId:
             case SessionService.RpcErrorId:
             case SessionService.RpcAnswerUnknownId:
@@ -1015,6 +1189,30 @@ public sealed partial class MtSession
         Emit(MtSessionGap.NewSession(firstMessageId));
     }
 
+    private void OnPong(ReadOnlySpan<byte> body)
+    {
+        if (body.Length != 20)
+            return;
+        var reader = new TlReader(body);
+        _ = reader.ReadUInt32();
+        _ = reader.ReadInt64(); // msg_id
+        long pingId = reader.ReadInt64();
+        if (!_hasPendingPingRtt || pingId != _pendingPingId)
+            return;
+
+        _hasPendingPingRtt = false;
+        TimeSpan sample = _options.TimeProvider.GetElapsedTime(_pendingPingRttAt);
+        if (sample < TimeSpan.Zero)
+            return;
+
+        long sampleTicks = sample.Ticks;
+        long previous = Volatile.Read(ref _smoothedRttTicks);
+        long next = previous < 0
+            ? sampleTicks
+            : (previous * 3 + sampleTicks) / 4;
+        Volatile.Write(ref _smoothedRttTicks, next);
+    }
+
     private void OnMsgsStateRequest(ReadOnlySpan<byte> body, long requestMessageId)
     {
         var reader = new TlReader(body);
@@ -1032,7 +1230,7 @@ public sealed partial class MtSession
         }
 
         reader.RequireEnd();
-        byte[] payload = EncryptMessage(NextMessageId(contentRelated: false, out int seqNo), seqNo,
+        RentedPayload payload = EncryptMessage(NextMessageId(contentRelated: false, out int seqNo), seqNo,
             SessionService.WriteMsgsStateInfo(requestMessageId, info));
         EnqueueControl(payload, OutboundKind.StateInfo);
     }

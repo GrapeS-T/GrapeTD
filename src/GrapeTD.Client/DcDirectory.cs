@@ -12,9 +12,9 @@ internal sealed class DcDirectory
 {
     private readonly Lock _sync = new();
     private readonly Dictionary<int, IPEndPoint> _bootstrap;
-    private Dictionary<int, IPEndPoint> _ordinary = [];
-    private Dictionary<int, IPEndPoint> _media = [];
-    private Dictionary<int, IPEndPoint> _cdn = [];
+    private Dictionary<int, List<IPEndPoint>> _ordinary = [];
+    private Dictionary<int, List<IPEndPoint>> _media = [];
+    private Dictionary<int, List<IPEndPoint>> _cdn = [];
 
     internal DcDirectory(IReadOnlyDictionary<int, IPEndPoint> bootstrap)
     {
@@ -33,10 +33,23 @@ internal sealed class DcDirectory
     {
         lock (_sync)
         {
-            if (_ordinary.TryGetValue(id, out var ordinary))
-                return Copy(ordinary);
+            if (_ordinary.TryGetValue(id, out var ordinary) && ordinary.Count > 0)
+                return Copy(ordinary[0]);
             if (_bootstrap.TryGetValue(id, out var bootstrap))
                 return Copy(bootstrap);
+        }
+        throw new InvalidOperationException($"No TCP Intermediate endpoint is configured for Telegram DC {id}.");
+    }
+
+    /// <summary>Resolves all ordinary endpoints of a DC ordered for RFC 8305 Happy Eyeballs.</summary>
+    internal IReadOnlyList<IPEndPoint> ResolveAll(int id)
+    {
+        lock (_sync)
+        {
+            if (_ordinary.TryGetValue(id, out var ordinary) && ordinary.Count > 0)
+                return CopyAll(ordinary);
+            if (_bootstrap.TryGetValue(id, out var bootstrap))
+                return [Copy(bootstrap)];
         }
         throw new InvalidOperationException($"No TCP Intermediate endpoint is configured for Telegram DC {id}.");
     }
@@ -45,7 +58,7 @@ internal sealed class DcDirectory
     internal bool HasOrdinaryRoute(int id)
     {
         lock (_sync)
-            return _ordinary.ContainsKey(id) || _bootstrap.ContainsKey(id);
+            return (_ordinary.TryGetValue(id, out var ordinary) && ordinary.Count > 0) || _bootstrap.ContainsKey(id);
     }
 
     /// <summary>
@@ -56,12 +69,27 @@ internal sealed class DcDirectory
     {
         lock (_sync)
         {
-            if (_media.TryGetValue(id, out var media))
-                return Copy(media);
-            if (_ordinary.TryGetValue(id, out var ordinary))
-                return Copy(ordinary);
+            if (_media.TryGetValue(id, out var media) && media.Count > 0)
+                return Copy(media[0]);
+            if (_ordinary.TryGetValue(id, out var ordinary) && ordinary.Count > 0)
+                return Copy(ordinary[0]);
             if (_bootstrap.TryGetValue(id, out var bootstrap))
                 return Copy(bootstrap);
+        }
+        throw new InvalidOperationException($"No TCP Intermediate endpoint is configured for Telegram DC {id}.");
+    }
+
+    /// <summary>Resolves all media endpoints of a DC ordered for RFC 8305 Happy Eyeballs.</summary>
+    internal IReadOnlyList<IPEndPoint> ResolveMediaAll(int id)
+    {
+        lock (_sync)
+        {
+            if (_media.TryGetValue(id, out var media) && media.Count > 0)
+                return CopyAll(media);
+            if (_ordinary.TryGetValue(id, out var ordinary) && ordinary.Count > 0)
+                return CopyAll(ordinary);
+            if (_bootstrap.TryGetValue(id, out var bootstrap))
+                return [Copy(bootstrap)];
         }
         throw new InvalidOperationException($"No TCP Intermediate endpoint is configured for Telegram DC {id}.");
     }
@@ -71,8 +99,19 @@ internal sealed class DcDirectory
     {
         lock (_sync)
         {
-            if (_cdn.TryGetValue(id, out var endpoint))
-                return Copy(endpoint);
+            if (_cdn.TryGetValue(id, out var endpoints) && endpoints.Count > 0)
+                return Copy(endpoints[0]);
+        }
+        throw new InvalidOperationException($"No CDN endpoint is configured for Telegram DC {id}.");
+    }
+
+    /// <summary>Resolves all CDN-flagged endpoints ordered for RFC 8305 Happy Eyeballs.</summary>
+    internal IReadOnlyList<IPEndPoint> ResolveCdnAll(int id)
+    {
+        lock (_sync)
+        {
+            if (_cdn.TryGetValue(id, out var endpoints) && endpoints.Count > 0)
+                return CopyAll(endpoints);
         }
         throw new InvalidOperationException($"No CDN endpoint is configured for Telegram DC {id}.");
     }
@@ -113,16 +152,12 @@ internal sealed class DcDirectory
                 if (TryRead(option, out var endpoint, out bool mediaOnly))
                 {
                     var routes = mediaOnly ? _media : _ordinary;
-                    if (!routes.TryGetValue(option.Id, out var old) ||
-                        ShouldReplace(old.AddressFamily, endpoint.AddressFamily, preferred))
-                        routes[option.Id] = endpoint;
+                    MergeEndpoint(routes, option.Id, endpoint, preferred);
                     continue;
                 }
                 if (TryReadCdn(option, out var cdn))
                 {
-                    if (!_cdn.TryGetValue(option.Id, out var old) ||
-                        ShouldReplace(old.AddressFamily, cdn.AddressFamily, preferred))
-                        _cdn[option.Id] = cdn;
+                    MergeEndpoint(_cdn, option.Id, cdn, preferred);
                 }
             }
         }
@@ -145,38 +180,100 @@ internal sealed class DcDirectory
         preferIpv6 ? AddressFamily.InterNetworkV6 : AddressFamily.InterNetwork;
 
     /// <summary>
-    /// A fresh server option replaces the current one unless it drops the preferred family. Options of
-    /// the same family carry newer server data, so the latest entry wins.
+    /// A fresh server option replaces the current primary unless it drops the preferred family,
+    /// while keeping alternate-family endpoints for Happy Eyeballs.
     /// </summary>
-    private static bool ShouldReplace(AddressFamily old, AddressFamily next, AddressFamily preferred) =>
-        next == preferred || old != preferred;
-
-    private static Dictionary<int, IPEndPoint> Select(DcOption[] options, bool media, AddressFamily preferred)
+    private static void MergeEndpoint(
+        Dictionary<int, List<IPEndPoint>> routes, int dcId, IPEndPoint endpoint, AddressFamily preferred)
     {
-        var next = new Dictionary<int, IPEndPoint>();
+        if (!routes.TryGetValue(dcId, out var list) || list.Count == 0)
+        {
+            routes[dcId] = [endpoint];
+            return;
+        }
+
+        // Remove duplicate if already present.
+        for (int i = list.Count - 1; i >= 0; i--)
+        {
+            if (list[i].Equals(endpoint))
+                list.RemoveAt(i);
+        }
+
+        if (list.Count == 0 || endpoint.AddressFamily == preferred || list[0].AddressFamily != preferred)
+            list.Insert(0, endpoint);
+        else
+            list.Add(endpoint);
+
+        routes[dcId] = InterleaveByFamily(list, list[0].AddressFamily);
+    }
+
+    private static Dictionary<int, List<IPEndPoint>> Select(DcOption[] options, bool media, AddressFamily preferred)
+    {
+        var grouped = new Dictionary<int, List<IPEndPoint>>();
         foreach (var option in options)
         {
             if (!TryRead(option, out var endpoint, out bool mediaOnly) || mediaOnly != media)
                 continue;
-            if (!next.TryGetValue(option.Id, out var old) ||
-                (old.AddressFamily != preferred && endpoint.AddressFamily == preferred))
-                next[option.Id] = endpoint;
+            if (!grouped.TryGetValue(option.Id, out var list))
+                grouped[option.Id] = list = [];
+            if (!list.Contains(endpoint))
+                list.Add(endpoint);
         }
-        return next;
+
+        foreach (int id in grouped.Keys.ToArray())
+            grouped[id] = InterleaveByFamily(grouped[id], preferred);
+        return grouped;
     }
 
-    private static Dictionary<int, IPEndPoint> SelectCdn(DcOption[] options, AddressFamily preferred)
+    private static Dictionary<int, List<IPEndPoint>> SelectCdn(DcOption[] options, AddressFamily preferred)
     {
-        var next = new Dictionary<int, IPEndPoint>();
+        var grouped = new Dictionary<int, List<IPEndPoint>>();
         foreach (var option in options)
         {
             if (!TryReadCdn(option, out var endpoint))
                 continue;
-            if (!next.TryGetValue(option.Id, out var old) ||
-                (old.AddressFamily != preferred && endpoint.AddressFamily == preferred))
-                next[option.Id] = endpoint;
+            if (!grouped.TryGetValue(option.Id, out var list))
+                grouped[option.Id] = list = [];
+            if (!list.Contains(endpoint))
+                list.Add(endpoint);
         }
-        return next;
+
+        foreach (int id in grouped.Keys.ToArray())
+            grouped[id] = InterleaveByFamily(grouped[id], preferred);
+        return grouped;
+    }
+
+    /// <summary>Interleaves preferred and alternate address families per RFC 8305 §4.</summary>
+    private static List<IPEndPoint> InterleaveByFamily(List<IPEndPoint> endpoints, AddressFamily preferred)
+    {
+        var primary = new List<IPEndPoint>();
+        var secondary = new List<IPEndPoint>();
+        foreach (var ep in endpoints)
+        {
+            if (ep.AddressFamily == preferred)
+                primary.Add(ep);
+            else
+                secondary.Add(ep);
+        }
+
+        var result = new List<IPEndPoint>(endpoints.Count);
+        int max = Math.Max(primary.Count, secondary.Count);
+        for (int i = 0; i < max; i++)
+        {
+            if (i < primary.Count)
+                result.Add(primary[i]);
+            if (i < secondary.Count)
+                result.Add(secondary[i]);
+        }
+        return result;
+    }
+
+    private static IPEndPoint[] CopyAll(List<IPEndPoint> endpoints)
+    {
+        var copy = new IPEndPoint[endpoints.Count];
+        for (int i = 0; i < endpoints.Count; i++)
+            copy[i] = Copy(endpoints[i]);
+        return copy;
     }
 
     private static bool TryRead(DcOption option, out IPEndPoint endpoint, out bool mediaOnly)

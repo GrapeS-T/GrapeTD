@@ -3,8 +3,10 @@ namespace GrapeTD.Client;
 /// <summary>Identifies one Telegram data-center connection by its role.</summary>
 internal enum DcRole
 {
-    /// <summary>The home or a migrated ordinary DC connection.</summary>
+    /// <summary>The home or a migrated ordinary DC connection (interactive RPCs and updates).</summary>
     Ordinary,
+    /// <summary>An auxiliary home-DC connection for heavy read-only background queries; shares the ordinary auth key and does not receive updates.</summary>
+    Background,
     /// <summary>A file or media connection; it may use a media-only endpoint.</summary>
     Media,
     /// <summary>A CDN connection with its own authorization key and no account authorization.</summary>

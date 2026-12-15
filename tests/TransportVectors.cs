@@ -25,6 +25,8 @@ internal static class TransportVectors
         await QuotaWaitsForLeaseReleaseAsync();
         await PartialSendClosesLinkAsync();
         await DisposeClosesLinkAsync();
+        await HappyEyeballsFallsBackOnBlackholeAsync();
+        await ProxyRouteDisablesHappyEyeballsAndDirectFallbackAsync();
     }
 
     private static async Task FragmentedFrameIsDeliveredWholeAsync()
@@ -411,6 +413,115 @@ internal static class TransportVectors
         {
             throw new Exception(message);
         }
+    }
+
+    private static async Task HappyEyeballsFallsBackOnBlackholeAsync()
+    {
+        using var guard = Timeout();
+        using var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        var working = (IPEndPoint)listener.LocalEndpoint;
+        var blackhole = new IPEndPoint(IPAddress.Parse("198.51.100.1"), 443);
+        var blackholeCanceled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        var route = TransportRoute.Direct(blackhole, [working]);
+        var acceptTask = listener.AcceptSocketAsync(guard.Token);
+
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        using var link = await TransportLink.ConnectAsync(
+            route,
+            MaxFrameBytes,
+            FrameBudget,
+            ArrayPool<byte>.Shared,
+            async (ep, ct) =>
+            {
+                if (ep.Equals(blackhole))
+                {
+                    try
+                    {
+                        await Task.Delay(TimeSpan.FromSeconds(30), ct).ConfigureAwait(false);
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        blackholeCanceled.TrySetResult();
+                        throw;
+                    }
+                }
+                var sock = new Socket(ep.AddressFamily, SocketType.Stream, ProtocolType.Tcp) { NoDelay = true };
+                await sock.ConnectAsync(ep, ct).ConfigureAwait(false);
+                return sock;
+            },
+            guard.Token);
+        sw.Stop();
+
+        Require(sw.Elapsed < TimeSpan.FromMilliseconds(500),
+            $"Happy Eyeballs took {sw.ElapsedMilliseconds} ms (expected ~200ms stagger + loopback RTT).");
+        await blackholeCanceled.Task.WaitAsync(TimeSpan.FromSeconds(1));
+
+        using Socket peer = await acceptTask;
+        byte[] id = new byte[4];
+        int read = 0;
+        while (read < 4)
+            read += await peer.ReceiveAsync(id.AsMemory(read), SocketFlags.None, guard.Token);
+        Require(id.AsSpan().SequenceEqual(new byte[] { 0xEE, 0xEE, 0xEE, 0xEE }),
+            "Happy Eyeballs winner did not send TCP Intermediate identifier.");
+    }
+
+    private static async Task ProxyRouteDisablesHappyEyeballsAndDirectFallbackAsync()
+    {
+        using var guard = Timeout();
+        using var directListener = new TcpListener(IPAddress.Loopback, 0);
+        directListener.Start();
+        var workingDirect = (IPEndPoint)directListener.LocalEndpoint;
+
+        // Grab an unused local port for an unreachable proxy.
+        int deadPort;
+        using (var probe = new TcpListener(IPAddress.Loopback, 0))
+        {
+            probe.Start();
+            deadPort = ((IPEndPoint)probe.LocalEndpoint).Port;
+        }
+        var deadProxy = new IPEndPoint(IPAddress.Loopback, deadPort);
+
+        var dialed = new List<IPEndPoint>();
+        var route = TransportRoute.Socks5(workingDirect, deadProxy);
+        Require(route.HasProxy && route.AlternateDestinations.Count == 0,
+            "Proxied route must not carry alternate direct endpoints.");
+
+        bool failed = false;
+        try
+        {
+            using var _ = await TransportLink.ConnectAsync(
+                route,
+                MaxFrameBytes,
+                FrameBudget,
+                ArrayPool<byte>.Shared,
+                async (ep, ct) =>
+                {
+                    lock (dialed)
+                        dialed.Add(ep);
+                    var sock = new Socket(ep.AddressFamily, SocketType.Stream, ProtocolType.Tcp) { NoDelay = true };
+                    try
+                    {
+                        await sock.ConnectAsync(ep, ct).ConfigureAwait(false);
+                        return sock;
+                    }
+                    catch
+                    {
+                        sock.Dispose();
+                        throw;
+                    }
+                },
+                guard.Token);
+        }
+        catch (SocketException)
+        {
+            failed = true;
+        }
+
+        Require(failed, "Connecting through a dead mandatory proxy must fail.");
+        Require(dialed.Count == 1 && dialed[0].Equals(deadProxy),
+            "Mandatory proxy route must only attempt the proxy endpoint and never dial the destination directly.");
     }
 
     private sealed class TrackingPool : ArrayPool<byte>

@@ -17,6 +17,7 @@ public sealed class TransportRoute
 {
     private readonly byte[]? _username;
     private readonly byte[]? _password;
+    private readonly IPEndPoint[] _alternates;
 
     /// <summary>Creates a direct route, or a SOCKS5 route when <paramref name="proxy"/> is given.</summary>
     /// <param name="destination">The DC endpoint that must be reached.</param>
@@ -41,6 +42,7 @@ public sealed class TransportRoute
         // Endpoints are mutable, so the route keeps its own copies and stays fixed for the connection.
         Destination = new IPEndPoint(destination.Address, destination.Port);
         Proxy = proxy is null ? null : new IPEndPoint(proxy.Address, proxy.Port);
+        _alternates = [];
 
         if ((username is null) != (password is null))
         {
@@ -79,14 +81,51 @@ public sealed class TransportRoute
         Validate();
     }
 
+    private TransportRoute(IPEndPoint destination, IReadOnlyList<IPEndPoint> alternates)
+    {
+        ArgumentNullException.ThrowIfNull(destination);
+        ArgumentNullException.ThrowIfNull(alternates);
+        Destination = new IPEndPoint(destination.Address, destination.Port);
+        Proxy = null;
+        if (alternates.Count == 0)
+        {
+            _alternates = [];
+        }
+        else
+        {
+            var list = new List<IPEndPoint>(alternates.Count);
+            foreach (var alt in alternates)
+            {
+                ArgumentNullException.ThrowIfNull(alt);
+                var copy = new IPEndPoint(alt.Address, alt.Port);
+                if (!copy.Equals(Destination) && !list.Contains(copy))
+                    list.Add(copy);
+            }
+            _alternates = [.. list];
+        }
+        Validate();
+    }
+
     /// <summary>The DC endpoint this route must reach.</summary>
     public IPEndPoint Destination { get; }
+
+    /// <summary>
+    /// Additional direct endpoints for RFC 8305 Happy Eyeballs racing. Always empty when
+    /// <see cref="HasProxy"/> is <see langword="true"/>.
+    /// </summary>
+    public IReadOnlyList<IPEndPoint> AlternateDestinations => _alternates;
 
     /// <summary>The mandatory SOCKS5 proxy, or <see langword="null"/> for a direct route.</summary>
     public IPEndPoint? Proxy { get; }
 
     /// <summary>Creates the route that connects to <paramref name="destination"/> without a proxy.</summary>
     public static TransportRoute Direct(IPEndPoint destination) => new(destination);
+
+    /// <summary>
+    /// Creates a direct route with optional fallback endpoints for Happy Eyeballs (RFC 8305).
+    /// </summary>
+    public static TransportRoute Direct(IPEndPoint destination, IReadOnlyList<IPEndPoint>? alternates) =>
+        alternates is null or { Count: 0 } ? new(destination) : new(destination, alternates);
 
     /// <summary>Creates a route whose every connection goes through <paramref name="proxy"/>.</summary>
     /// <remarks>The proxy is mandatory: a proxy failure never opens a direct connection.</remarks>
@@ -111,6 +150,10 @@ public sealed class TransportRoute
         if (Proxy is not null)
         {
             ValidateEndpoint(Proxy, nameof(Proxy));
+        }
+        foreach (var alt in _alternates)
+        {
+            ValidateEndpoint(alt, nameof(AlternateDestinations));
         }
     }
 

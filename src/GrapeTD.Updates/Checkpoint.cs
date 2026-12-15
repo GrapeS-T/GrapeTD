@@ -112,6 +112,9 @@ public enum UpdateNoticeKind
     /// <see cref="RecoveryStep"/>: cursors and counters only, never a payload.
     /// </summary>
     RecoveryStep,
+
+    /// <summary>A global <c>differenceTooLong</c> adopted a new server state without replaying missed updates.</summary>
+    GlobalResetApplied,
 }
 
 /// <summary>Why one global difference attempt did not close the gap. Cursors and counters only.</summary>

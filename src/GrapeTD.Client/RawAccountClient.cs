@@ -125,11 +125,14 @@ public sealed partial class RawAccountClient : IAsyncDisposable
         int currentHome = dc;
         cancellationToken.ThrowIfCancellationRequested();
         _ = budget.Remaining();
-        var body = EncodeMethod(method);
+        DcRole role = SelectRoleForMethod(method.Name, _options.IsolateBackgroundTraffic, IsAuthorizedOn(dc));
+        var body = role == DcRole.Background
+            ? EncodeMethod(new InvokeWithoutUpdates<TResult> { Query = method })
+            : EncodeMethod(method);
         try
         {
             var (result, _) = await DispatchCoreAsync(method, budget, maximumFloodWait, unknownRetries,
-                cancellationToken, stop.Token, deadline.Token, id, dc, currentHome, DcRole.Ordinary,
+                cancellationToken, stop.Token, deadline.Token, id, dc, currentHome, role,
                 DispatchMode.Standard, body).ConfigureAwait(false);
             return result;
         }
@@ -138,6 +141,17 @@ public sealed partial class RawAccountClient : IAsyncDisposable
             CryptographicOperations.ZeroMemory(body);
         }
     }
+
+    internal static DcRole SelectRoleForMethod(string methodName, bool isolateBackgroundTraffic, bool authorized) =>
+        isolateBackgroundTraffic && authorized && IsBackgroundReadMethod(methodName)
+            ? DcRole.Background
+            : DcRole.Ordinary;
+
+    internal static bool IsBackgroundReadMethod(string methodName) => methodName is
+        "messages.getDialogs" or "messages.getHistory" or "messages.search" or "messages.searchGlobal" or
+        "messages.getReplies" or "messages.getMessages" or "messages.getMessagesViews" or
+        "channels.getFullChannel" or "channels.getParticipants" or "channels.getMessages" or
+        "users.getFullUser" or "contacts.getContacts" or "photos.getUserPhotos";
 
     private async ValueTask AwaitInitializationAsync(CancellationTokenSource deadline,
         CancellationToken cancellationToken, CancellationToken stop)
@@ -189,19 +203,21 @@ public sealed partial class RawAccountClient : IAsyncDisposable
         {
             try
             {
-                await _flood.WaitAsync(dc, maximumFloodWait, budget, stop).ConfigureAwait(false);
+                await _flood.WaitAsync(dc, maximumFloodWait, budget, stop, method.Name).ConfigureAwait(false);
                 var session = await _sessions.GetAsync(new SessionKey(dc, role), stop).ConfigureAwait(false);
                 // Session opening may have overlapped another operation receiving a flood wait.
-                await _flood.WaitAsync(dc, maximumFloodWait, budget, stop).ConfigureAwait(false);
+                await _flood.WaitAsync(dc, maximumFloodWait, budget, stop, method.Name).ConfigureAwait(false);
                 TResult result = await session.InvokeAsync(method.Name, id, body, method.Decode, budget.Remaining(), cancellationToken)
                     .ConfigureAwait(false);
                 ObserveAuthorization(dc, result);
                 ObservePeers(result);
+                if (dc == HomeDcId && IsAuthorizedOn(dc))
+                    ObserveAffectedPeerPts(method, result);
                 return (result, dc);
             }
             catch (RpcErrorException error) when (RpcErrorNames.TryFloodWait(error.ErrorType, out int seconds))
             {
-                TimeSpan remaining = _flood.Extend(dc, TimeSpan.FromSeconds(seconds));
+                TimeSpan remaining = _flood.Extend(dc, TimeSpan.FromSeconds(seconds), method.Name);
                 if (remaining > maximumFloodWait || attempt >= 3)
                     throw new TelegramFloodWaitException(dc, remaining);
             }
@@ -250,11 +266,11 @@ public sealed partial class RawAccountClient : IAsyncDisposable
         var budget = new RpcBudget(_options.TimeProvider, _options.DefaultTimeout);
         int dc = key.DcId;
         bool cdn = key.Role == DcRole.Cdn;
-        bool media = key.Role == DcRole.Media;
-        if (media)
+        bool auxiliary = key.Role is DcRole.Media or DcRole.Background;
+        if (auxiliary)
         {
-            // A media connection carries the DC's ordinary authorization key and sends no init
-            // query: the ordinary session performs the handshake and the one-time initConnection
+            // Media and background connections carry the DC's ordinary authorization key and send no
+            // init query: the ordinary session performs the handshake and the one-time initConnection
             // query for that key. Establishing it first also learns the discovered routes,
             // including media-only endpoints, and keeps the update stream on the ordinary session.
             await _sessions.GetAsync(dc, stop.Token).ConfigureAwait(false);
@@ -266,14 +282,16 @@ public sealed partial class RawAccountClient : IAsyncDisposable
             // itself only needs its configured bootstrap endpoint, so this cannot recurse.
             await _sessions.GetAsync(_options.BootstrapDcId, stop.Token).ConfigureAwait(false);
         }
-        IPEndPoint endpoint = key.Role switch
+        IReadOnlyList<IPEndPoint> endpoints = key.Role switch
         {
-            DcRole.Ordinary => _directory.Resolve(dc),
-            DcRole.Media => _directory.ResolveMedia(dc),
-            _ => _directory.ResolveCdn(dc),
+            DcRole.Ordinary or DcRole.Background => _directory.ResolveAll(dc),
+            DcRole.Media => _directory.ResolveMediaAll(dc),
+            _ => _directory.ResolveCdnAll(dc),
         };
+        IPEndPoint endpoint = endpoints[0];
         RsaPublicKey? cdnKey = cdn ? GetCdnKey(dc) : null;
-        var route = _options.RouteFactory?.Invoke(endpoint) ?? TransportRoute.Direct(endpoint);
+        var route = _options.RouteFactory?.Invoke(endpoint)
+            ?? TransportRoute.Direct(endpoint, endpoints.Count > 1 ? endpoints.Skip(1).ToArray() : null);
         if (!route.Destination.Equals(endpoint))
             throw new ArgumentException("The Telegram transport route targets a different endpoint.");
         var (link, frameBytes) = await ConnectSessionLinkAsync(route, key.Role, stop.Token).ConfigureAwait(false);
@@ -295,9 +313,9 @@ public sealed partial class RawAccountClient : IAsyncDisposable
                 auth = await AuthHandshake.CreateAsync(handshakeDcId, cdnKey!, link.SendAsync, ReceiveAsync, stop.Token)
                     .ConfigureAwait(false);
             }
-            else if (media)
+            else if (auxiliary)
             {
-                // The ordinary session established the DC key above; a media connection only carries it.
+                // The ordinary session established the DC key above; media and background connections only carry it.
                 auth = RestoreDc(dc) ?? throw new InvalidDataException(
                     $"No account authorization key is stored for Telegram DC {dc}.");
             }
@@ -352,7 +370,7 @@ public sealed partial class RawAccountClient : IAsyncDisposable
     {
         // A full 1 MiB file chunk plus its TL and MTProto headers needs the next pool size class.
         // Only media/CDN links accept that class; one such frame consumes the existing receive budget.
-        int frameBytes = role == DcRole.Ordinary ? AccountFrameBytes : InFlightFrameBytes;
+        int frameBytes = role is DcRole.Ordinary or DcRole.Background ? AccountFrameBytes : InFlightFrameBytes;
         var link = await TransportLink.ConnectAsync(route, frameBytes, InFlightFrameBytes, cancellationToken)
             .ConfigureAwait(false);
         return (link, frameBytes);

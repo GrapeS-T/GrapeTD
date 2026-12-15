@@ -30,12 +30,18 @@ public sealed class TransportLink : IDisposable
     // Sent once before any frame, as the Intermediate transport requires.
     private static readonly byte[] TransportIdentifier = [0xEE, 0xEE, 0xEE, 0xEE];
 
+    // RFC 8305 connection attempt delay between staggered Happy Eyeballs candidates.
+    private static readonly TimeSpan HappyEyeballsDelay = TimeSpan.FromMilliseconds(200);
+
     private readonly Socket _socket;
     private readonly ArrayPool<byte> _pool;
     private readonly int _maxFrameBytes;
     private readonly ByteQuota _quota;
     private readonly byte[] _receiveHeader = new byte[HeaderSize];
-    private readonly byte[] _sendHeader = new byte[HeaderSize];
+    private readonly byte[] _sendBuffer = new byte[4096];
+    private readonly byte[] _recvBuffer = new byte[8192];
+    private int _recvOffset;
+    private int _recvCount;
 
     private int _receiveActive;
     private int _sendActive;
@@ -72,7 +78,7 @@ public sealed class TransportLink : IDisposable
         ArgumentNullException.ThrowIfNull(endpoint);
         ValidateLimits(maxFrameBytes, maxInFlightBytes);
         return ConnectCoreAsync(
-            new TransportRoute(endpoint), maxFrameBytes, maxInFlightBytes, ArrayPool<byte>.Shared, ct);
+            new TransportRoute(endpoint), maxFrameBytes, maxInFlightBytes, ArrayPool<byte>.Shared, dialer: null, ct);
     }
 
     internal static ValueTask<TransportLink> ConnectAsync(
@@ -82,7 +88,7 @@ public sealed class TransportLink : IDisposable
         ArgumentNullException.ThrowIfNull(pool);
         ValidateLimits(maxFrameBytes, maxInFlightBytes);
         return ConnectCoreAsync(
-            new TransportRoute(endpoint), maxFrameBytes, maxInFlightBytes, pool, ct);
+            new TransportRoute(endpoint), maxFrameBytes, maxInFlightBytes, pool, dialer: null, ct);
     }
 
     /// <summary>Connects a TCP Intermediate link over <paramref name="route"/>.</summary>
@@ -106,7 +112,17 @@ public sealed class TransportLink : IDisposable
     {
         ArgumentNullException.ThrowIfNull(route);
         ValidateLimits(maxFrameBytes, maxInFlightBytes);
-        return ConnectCoreAsync(route, maxFrameBytes, maxInFlightBytes, ArrayPool<byte>.Shared, ct);
+        return ConnectCoreAsync(route, maxFrameBytes, maxInFlightBytes, ArrayPool<byte>.Shared, dialer: null, ct);
+    }
+
+    internal static ValueTask<TransportLink> ConnectAsync(
+        TransportRoute route, int maxFrameBytes, int maxInFlightBytes, ArrayPool<byte> pool,
+        Func<IPEndPoint, CancellationToken, ValueTask<Socket>>? dialer, CancellationToken ct)
+    {
+        ArgumentNullException.ThrowIfNull(route);
+        ArgumentNullException.ThrowIfNull(pool);
+        ValidateLimits(maxFrameBytes, maxInFlightBytes);
+        return ConnectCoreAsync(route, maxFrameBytes, maxInFlightBytes, pool, dialer, ct);
     }
 
     /// <summary>Sends one frame body, prefixing it with the little-endian length.</summary>
@@ -138,9 +154,27 @@ public sealed class TransportLink : IDisposable
 
         try
         {
-            BinaryPrimitives.WriteInt32LittleEndian(_sendHeader, payload.Length);
-            await SendAllAsync(_sendHeader, ct).ConfigureAwait(false);
-            await SendAllAsync(payload, ct).ConfigureAwait(false);
+            int total = HeaderSize + payload.Length;
+            if (total <= _sendBuffer.Length)
+            {
+                BinaryPrimitives.WriteInt32LittleEndian(_sendBuffer, payload.Length);
+                payload.Span.CopyTo(_sendBuffer.AsSpan(HeaderSize));
+                await SendAllAsync(_sendBuffer.AsMemory(0, total), ct).ConfigureAwait(false);
+            }
+            else
+            {
+                byte[] rented = _pool.Rent(total);
+                try
+                {
+                    BinaryPrimitives.WriteInt32LittleEndian(rented, payload.Length);
+                    payload.Span.CopyTo(rented.AsSpan(HeaderSize));
+                    await SendAllAsync(rented.AsMemory(0, total), ct).ConfigureAwait(false);
+                }
+                finally
+                {
+                    _pool.Return(rented);
+                }
+            }
         }
         catch
         {
@@ -261,15 +295,30 @@ public sealed class TransportLink : IDisposable
     }
 
     private static async ValueTask<TransportLink> ConnectCoreAsync(
-        TransportRoute route, int maxFrameBytes, int maxInFlightBytes, ArrayPool<byte> pool, CancellationToken ct)
+        TransportRoute route, int maxFrameBytes, int maxInFlightBytes, ArrayPool<byte> pool,
+        Func<IPEndPoint, CancellationToken, ValueTask<Socket>>? dialer, CancellationToken ct)
     {
         // Route problems surface before a socket exists; a failed mandatory proxy never degrades to direct.
         route.Validate();
-        IPEndPoint contact = route.Proxy ?? route.Destination;
-        var socket = new Socket(contact.AddressFamily, SocketType.Stream, ProtocolType.Tcp) { NoDelay = true };
+        Socket socket;
+        if (!route.HasProxy && route.AlternateDestinations.Count > 0)
+        {
+            var candidates = new IPEndPoint[1 + route.AlternateDestinations.Count];
+            candidates[0] = route.Destination;
+            for (int i = 0; i < route.AlternateDestinations.Count; i++)
+                candidates[1 + i] = route.AlternateDestinations[i];
+            socket = await ConnectHappyEyeballsAsync(candidates, dialer, ct).ConfigureAwait(false);
+        }
+        else
+        {
+            // Hard invariant: when HasProxy is true, Happy Eyeballs is completely disabled and we
+            // connect exclusively to route.Proxy.
+            IPEndPoint contact = route.Proxy ?? route.Destination;
+            socket = await DialAsync(contact, dialer, ct).ConfigureAwait(false);
+        }
+
         try
         {
-            await socket.ConnectAsync(contact, ct).ConfigureAwait(false);
             if (route.HasProxy)
             {
                 await Socks5.ConnectAsync(socket, route, ct).ConfigureAwait(false);
@@ -285,6 +334,130 @@ public sealed class TransportLink : IDisposable
         }
 
         return new TransportLink(socket, pool, maxFrameBytes, maxInFlightBytes);
+    }
+
+    private static async ValueTask<Socket> DialAsync(
+        IPEndPoint contact, Func<IPEndPoint, CancellationToken, ValueTask<Socket>>? dialer, CancellationToken ct)
+    {
+        if (dialer is not null)
+            return await dialer(contact, ct).ConfigureAwait(false);
+
+        var socket = new Socket(contact.AddressFamily, SocketType.Stream, ProtocolType.Tcp) { NoDelay = true };
+        ConfigureKeepAlive(socket);
+        try
+        {
+            await socket.ConnectAsync(contact, ct).ConfigureAwait(false);
+            return socket;
+        }
+        catch
+        {
+            socket.Dispose();
+            throw;
+        }
+    }
+
+    private static async ValueTask<Socket> ConnectHappyEyeballsAsync(
+        IPEndPoint[] candidates, Func<IPEndPoint, CancellationToken, ValueTask<Socket>>? dialer, CancellationToken ct)
+    {
+        using var winnerCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        var inFlight = new List<Task<Socket>>(candidates.Length);
+        Exception? lastError = null;
+        int nextIndex = 0;
+
+        static async Task<Socket> AttemptAsync(
+            IPEndPoint endpoint, Func<IPEndPoint, CancellationToken, ValueTask<Socket>>? dial, CancellationToken token)
+        {
+            Socket s = await DialAsync(endpoint, dial, token).ConfigureAwait(false);
+            if (token.IsCancellationRequested)
+            {
+                s.Dispose();
+                throw new OperationCanceledException(token);
+            }
+            return s;
+        }
+
+        try
+        {
+            while (nextIndex < candidates.Length || inFlight.Count > 0)
+            {
+                if (nextIndex < candidates.Length)
+                    inFlight.Add(AttemptAsync(candidates[nextIndex++], dialer, winnerCts.Token));
+
+                while (inFlight.Count > 0)
+                {
+                    Task completed;
+                    if (nextIndex < candidates.Length)
+                    {
+                        using var staggerCts = CancellationTokenSource.CreateLinkedTokenSource(winnerCts.Token);
+                        Task delayTask = Task.Delay(HappyEyeballsDelay, staggerCts.Token);
+                        var waitTasks = new Task[inFlight.Count + 1];
+                        for (int i = 0; i < inFlight.Count; i++)
+                            waitTasks[i] = inFlight[i];
+                        waitTasks[inFlight.Count] = delayTask;
+                        completed = await Task.WhenAny(waitTasks).ConfigureAwait(false);
+                        staggerCts.Cancel();
+                        if (ReferenceEquals(completed, delayTask))
+                            break; // stagger elapsed: launch next candidate
+                    }
+                    else
+                    {
+                        completed = await Task.WhenAny(inFlight).ConfigureAwait(false);
+                    }
+
+                    var finished = (Task<Socket>)completed;
+                    inFlight.Remove(finished);
+                    if (finished.IsCompletedSuccessfully)
+                    {
+                        Socket winner = finished.Result;
+                        winnerCts.Cancel();
+                        DisposeLosers(inFlight);
+                        return winner;
+                    }
+
+                    if (finished.IsFaulted)
+                        lastError = finished.Exception?.InnerException ?? finished.Exception;
+
+                    // Fast failure: if more candidates remain, launch the next immediately without waiting.
+                    if (nextIndex < candidates.Length)
+                        break;
+                }
+            }
+        }
+        catch
+        {
+            winnerCts.Cancel();
+            DisposeLosers(inFlight);
+            throw;
+        }
+
+        ct.ThrowIfCancellationRequested();
+        throw lastError ?? new SocketException((int)SocketError.HostUnreachable);
+    }
+
+    private static void DisposeLosers(List<Task<Socket>> inFlight)
+    {
+        foreach (var task in inFlight)
+        {
+            _ = task.ContinueWith(static t =>
+            {
+                if (t.IsCompletedSuccessfully)
+                    t.Result.Dispose();
+                else
+                    _ = t.Exception;
+            }, TaskScheduler.Default);
+        }
+    }
+
+    private static void ConfigureKeepAlive(Socket socket)
+    {
+        try
+        {
+            socket.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.KeepAlive, true);
+            socket.SetSocketOption(SocketOptionLevel.Tcp, SocketOptionName.TcpKeepAliveTime, 15);
+            socket.SetSocketOption(SocketOptionLevel.Tcp, SocketOptionName.TcpKeepAliveInterval, 5);
+            socket.SetSocketOption(SocketOptionLevel.Tcp, SocketOptionName.TcpKeepAliveRetryCount, 3);
+        }
+        catch (Exception error) when (error is SocketException or PlatformNotSupportedException) { }
     }
 
     private ValueTask SendAllAsync(ReadOnlyMemory<byte> buffer, CancellationToken ct) =>
@@ -313,10 +486,37 @@ public sealed class TransportLink : IDisposable
         int read = 0;
         while (read < destination.Length)
         {
+            if (_recvCount > 0)
+            {
+                int take = Math.Min(_recvCount, destination.Length - read);
+                _recvBuffer.AsSpan(_recvOffset, take).CopyTo(destination.Span[read..]);
+                _recvOffset += take;
+                _recvCount -= take;
+                read += take;
+                continue;
+            }
+
+            int remaining = destination.Length - read;
             int received;
             try
             {
-                received = await _socket.ReceiveAsync(destination[read..], SocketFlags.None, ct).ConfigureAwait(false);
+                if (remaining >= _recvBuffer.Length)
+                {
+                    received = await _socket.ReceiveAsync(destination[read..], SocketFlags.None, ct).ConfigureAwait(false);
+                }
+                else
+                {
+                    received = await _socket.ReceiveAsync(_recvBuffer, SocketFlags.None, ct).ConfigureAwait(false);
+                    if (received > 0)
+                    {
+                        int take = Math.Min(received, remaining);
+                        _recvBuffer.AsSpan(0, take).CopyTo(destination.Span[read..]);
+                        _recvOffset = take;
+                        _recvCount = received - take;
+                        read += take;
+                        continue;
+                    }
+                }
             }
             catch (Exception error) when (error is SocketException or ObjectDisposedException)
             {

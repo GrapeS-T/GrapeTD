@@ -48,6 +48,10 @@ internal static class UpdateVectors
         await DifferenceCursorlessPayloadsDoNotConfirmAsync();
         await ChannelTooLongWithoutApplierRequiresResetAsync();
         await RestartBrokenChannelRetriesResolverOnceAsync();
+        await AcceptGlobalPtsAndChannelPtsAvoidGapsAsync();
+        await GlobalResetAppliedOnlyOnTooLongAsync();
+        await PriorityChannelBypassesDifferencePacingAsync();
+        await ReorderGracePeriodAbsorbsSmallJumpsAsync();
         CheckPeerStoreMinAndBounds();
     }
 
@@ -200,6 +204,12 @@ internal static class UpdateVectors
         await engine.StartAsync();
 
         Require(engine.State.BrokenChannels.Contains(1), "An unresolvable channel must stay broken.");
+        Require(engine.State.ChannelPts[2] == 5, "Healthy channels stay lazy on startup until a live gap.");
+
+        await engine.AcceptAsync(Envelope(UpdateEventOf("gap", UpdateCursor.ChannelPts(2, 7, 1))));
+        await engine.WhenSettledAsync();
+
+        Require(engine.State.BrokenChannels.Contains(1), "An unresolvable channel must stay broken.");
         Require(engine.State.ChannelPts[2] == 10, "Other channels must recover independently.");
         Require(notices.Any(n => n.Kind == UpdateNoticeKind.PeerResolutionRequired && n.ChannelId == 1),
             "An unresolvable channel must ask for peer resolution.");
@@ -330,6 +340,8 @@ internal static class UpdateVectors
             ChannelPts = new Dictionary<long, int> { [7] = 10 },
         });
         await engine.StartAsync();
+        engine.SignalGap(7);
+        await engine.WhenSettledAsync();
 
         Require(order.SequenceEqual(["dialog", "history", "apply", "catch-up"]), "Catch-up must wait for the replacement window to be applied.");
         Require(requestedFrom == 42, "The difference must restart from the taken dialog pts.");
@@ -644,6 +656,8 @@ internal static class UpdateVectors
             ChannelPts = new Dictionary<long, int> { [6] = 4 },
         });
         await engine.StartAsync();
+        engine.SignalGap(6);
+        await engine.WhenSettledAsync();
 
         var checkpoint = engine.CaptureCheckpoint();
         Require(checkpoint.BrokenChannels.Contains(6), "The checkpoint must keep the channel's broken reason.");
@@ -841,6 +855,8 @@ internal static class UpdateVectors
             ChannelPts = new Dictionary<long, int> { [7] = 10 },
         });
         await engine.StartAsync();
+        engine.SignalGap(7);
+        await engine.WhenSettledAsync();
 
         Require(engine.State.ChannelsRequiringReset.Contains(7),
             "A too-long channel without an applier must require a reset.");
@@ -889,6 +905,191 @@ internal static class UpdateVectors
             "A channel awaiting reset must survive the restart.");
         Require(!engine.State.ChannelsInGap.Contains(9),
             "A channel awaiting reset must not be retried as an ordinary gap.");
+    }
+
+    private static async Task AcceptGlobalPtsAndChannelPtsAvoidGapsAsync()
+    {
+        var backend = new FakeBackend { State = new GlobalCursors(10, 0, 0, 0) };
+        await using var engine = new UpdateEngine(FastOptions, backend);
+        engine.Restore(null);
+        await engine.StartAsync();
+        engine.SeedChannel(9, 20);
+
+        engine.AcceptGlobalPts(11, 1);
+        Require(engine.State.Global.Pts == 11 && !engine.State.GlobalGap,
+            "AcceptGlobalPts must advance global pts without opening a gap.");
+        await engine.AcceptAsync(Envelope(UpdateEventOf("g12", UpdateCursor.GlobalPts(12, 1))));
+        Require(engine.State.Global.Pts == 12 && !engine.State.GlobalGap && backend.DifferenceCalls == 0,
+            "Next global event after AcceptGlobalPts must apply cleanly without getDifference.");
+
+        engine.AcceptChannelPts(9, 21, 1);
+        Require(engine.State.ChannelPts[9] == 21 && !engine.State.ChannelsInGap.Contains(9),
+            "AcceptChannelPts must advance channel pts without opening a gap.");
+        await engine.AcceptAsync(Envelope(UpdateEventOf("c22", UpdateCursor.ChannelPts(9, 22, 1))));
+        Require(engine.State.ChannelPts[9] == 22 && !engine.State.ChannelsInGap.Contains(9) && backend.ChannelDifferenceCalls == 0,
+            "Next channel event after AcceptChannelPts must apply cleanly without getChannelDifference.");
+    }
+
+    private static async Task GlobalResetAppliedOnlyOnTooLongAsync()
+    {
+        // Normal difference must emit GapRecovered only, not GlobalResetApplied.
+        var normalBackend = new FakeBackend { State = new GlobalCursors(10, 0, 0, 0) };
+        normalBackend.Difference = _ => new GlobalDifferenceResult
+        {
+            Kind = GlobalDifferenceKind.Final,
+            Envelope = Envelope(UpdateEventOf("g11", UpdateCursor.GlobalPts(11, 1))),
+            NextCursors = new GlobalCursors(11, 0, 0, 0),
+        };
+        var normalNotices = new List<UpdateEngineNotice>();
+        await using (var engine = new UpdateEngine(FastOptions, normalBackend))
+        {
+            engine.Notice += normalNotices.Add;
+            engine.Restore(new UpdateCheckpoint { Global = new GlobalCursors(10, 0, 0, 0) });
+            await engine.StartAsync();
+        }
+        Require(normalNotices.Any(n => n.Kind == UpdateNoticeKind.GapRecovered),
+            "Normal difference must emit GapRecovered.");
+        Require(!normalNotices.Any(n => n.Kind == UpdateNoticeKind.GlobalResetApplied),
+            "Normal difference must not emit GlobalResetApplied.");
+
+        // differenceTooLong must emit GlobalResetApplied.
+        var tooLongBackend = new FakeBackend { State = new GlobalCursors(77, 0, 0, 0) };
+        tooLongBackend.Difference = _ => new GlobalDifferenceResult
+        {
+            Kind = GlobalDifferenceKind.TooLong,
+            TooLongPts = 77,
+        };
+        var tooLongNotices = new List<UpdateEngineNotice>();
+        await using (var engine = new UpdateEngine(FastOptions, tooLongBackend))
+        {
+            engine.Notice += tooLongNotices.Add;
+            engine.Restore(new UpdateCheckpoint { Global = new GlobalCursors(1, 0, 0, 0) });
+            await engine.StartAsync();
+        }
+        Require(tooLongNotices.Any(n => n.Kind == UpdateNoticeKind.GlobalResetApplied),
+            "differenceTooLong must emit GlobalResetApplied.");
+        Require(tooLongNotices.Any(n => n.Kind == UpdateNoticeKind.GapRecovered),
+            "differenceTooLong must still emit GapRecovered.");
+    }
+
+    private static async Task PriorityChannelBypassesDifferencePacingAsync()
+    {
+        var clock = new ManualClock();
+        var priorityCalled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var calledChannels = new List<long>();
+        var backend = new FakeBackend
+        {
+            State = new GlobalCursors(0, 0, 0, 0),
+            ChannelDifference = (channelId, _) =>
+            {
+                lock (calledChannels)
+                    calledChannels.Add(channelId);
+                if (channelId == 2)
+                    priorityCalled.TrySetResult();
+                return new ChannelDifferenceResult { Kind = ChannelDifferenceKind.Empty, NewPts = 10, Final = true };
+            },
+        };
+
+        var options = new UpdateEngineOptions
+        {
+            RetryDelay = TimeSpan.Zero,
+            TimeProvider = clock,
+        };
+        await using var engine = new UpdateEngine(options, backend);
+        engine.Restore(null);
+        await engine.StartAsync();
+        engine.SeedChannel(1, 1);
+        engine.SeedChannel(2, 1);
+        engine.SeedChannel(3, 1);
+
+        // First non-priority channel populates _lastChannelDifference at t=0.
+        engine.SignalGap(1);
+        await engine.WhenSettledAsync();
+        Require(engine.State.ChannelPts[1] == 10, "First channel must recover.");
+
+        // Mark channel 2 as priority. Signal gap on non-priority channel 3 (must wait 500ms) and priority channel 2 (must run immediately).
+        engine.SetPriorityChannel(2);
+        engine.SignalGap(3);
+        engine.SignalGap(2);
+
+        await priorityCalled.Task.WaitAsync(TimeSpan.FromSeconds(2));
+        // Give channel 2 recovery a moment to apply its result.
+        var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(2);
+        while (engine.State.ChannelPts[2] != 10 && DateTime.UtcNow < deadline)
+            await Task.Delay(5);
+
+        Require(engine.State.ChannelPts[2] == 10, "Priority channel must recover without waiting 500ms pacing.");
+        lock (calledChannels)
+            Require(!calledChannels.Contains(3), "Non-priority channel must still be waiting for the 500ms pacing interval.");
+
+        // Advance clock so channel 3 finishes cleanly.
+        clock.Advance(TimeSpan.FromMilliseconds(500));
+        await engine.WhenSettledAsync();
+        Require(engine.State.ChannelPts[3] == 10, "Non-priority channel must recover after the pacing interval elapses.");
+    }
+
+    private static async Task ReorderGracePeriodAbsorbsSmallJumpsAsync()
+    {
+        var clock = new ManualClock();
+        var backend = new FakeBackend
+        {
+            State = new GlobalCursors(100, 0, 0, 0),
+            Difference = from => new GlobalDifferenceResult
+            {
+                Kind = GlobalDifferenceKind.Final,
+                Envelope = Envelope(UpdateEventOf("g103", UpdateCursor.GlobalPts(103, 1))),
+                NextCursors = new GlobalCursors(103, 0, 0, 0),
+            },
+        };
+        var options = new UpdateEngineOptions
+        {
+            RetryDelay = TimeSpan.Zero,
+            TimeProvider = clock,
+            ReorderGracePeriod = TimeSpan.FromMilliseconds(200),
+            ReorderMaxPtsDelta = 4,
+        };
+        await using var engine = new UpdateEngine(options, backend);
+        engine.Restore(null);
+        await engine.StartAsync();
+        var sub = engine.Subscribe();
+
+        // 1. Out-of-order pts=102 then pts=101 within grace window -> 0 getDifference calls, delivered 101 then 102.
+        await engine.AcceptAsync(Envelope(UpdateEventOf("g102", UpdateCursor.GlobalPts(102, 1))));
+        Require(!engine.State.GlobalGap && backend.DifferenceCalls == 0,
+            "Small pts jump must be held in reorder buffer without opening a gap.");
+        Require(sub.PendingCount == 0, "Out-of-order event must wait for missing pts.");
+
+        clock.Advance(TimeSpan.FromMilliseconds(50));
+        await engine.AcceptAsync(Envelope(UpdateEventOf("g101", UpdateCursor.GlobalPts(101, 1))));
+        Require(!engine.State.GlobalGap && backend.DifferenceCalls == 0,
+            "Arriving missing pts within grace period must resolve with 0 getDifference calls.");
+        Require(engine.State.Global.Pts == 102, "Engine pts must advance through both reordered events.");
+        Require(sub.PendingCount == 2, "Both reordered events must be delivered.");
+        Require((string)(await sub.ReadAsync()).Payload == "g101", "Missing pts 101 must be delivered first.");
+        Require((string)(await sub.ReadAsync()).Payload == "g102", "Buffered pts 102 must be delivered second.");
+
+        // 2. Channel reorder: pts=202 then pts=201 -> 0 getChannelDifference calls.
+        engine.SeedChannel(42, 200);
+        await engine.AcceptAsync(Envelope(UpdateEventOf("c202", UpdateCursor.ChannelPts(42, 202, 1))));
+        Require(!engine.State.ChannelsInGap.Contains(42) && backend.ChannelDifferenceCalls == 0,
+            "Small channel pts jump must be held without opening channel gap.");
+        await engine.AcceptAsync(Envelope(UpdateEventOf("c201", UpdateCursor.ChannelPts(42, 201, 1))));
+        Require(engine.State.ChannelPts[42] == 202 && backend.ChannelDifferenceCalls == 0,
+            "Channel reorder must resolve with 0 getChannelDifference calls.");
+        Require((string)(await sub.ReadAsync()).Payload == "c201", "Channel pts 201 must be delivered first.");
+        Require((string)(await sub.ReadAsync()).Payload == "c202", "Channel pts 202 must be delivered second.");
+
+        // 3. Missing pts never arrives -> advancing clock past ReorderGracePeriod triggers getDifference.
+        await engine.AcceptAsync(Envelope(UpdateEventOf("g104", UpdateCursor.GlobalPts(104, 1))));
+        Require(!engine.State.GlobalGap && backend.DifferenceCalls == 0,
+            "Held event must not trigger getDifference before grace period expires.");
+        clock.Advance(TimeSpan.FromMilliseconds(200));
+        await engine.WhenSettledAsync();
+        Require(backend.DifferenceCalls == 1, "Expired reorder grace period must trigger getDifference.");
+        Require(engine.State.Global.Pts == 104 && !engine.State.GlobalGap,
+            "Recovery after reorder timeout must deliver missing pts 103 and buffered pts 104.");
+        Require((string)(await sub.ReadAsync()).Payload == "g103", "Recovered pts 103 must be delivered first.");
+        Require((string)(await sub.ReadAsync()).Payload == "g104", "Held pts 104 must be replayed after recovery.");
     }
 
     private static void CheckPeerStoreMinAndBounds()
@@ -1023,5 +1224,103 @@ internal static class UpdateVectors
         public ValueTask<ChannelHistoryWindow> GetChannelHistoryAsync(long channelId, int limit,
             CancellationToken cancellationToken) =>
             ValueTask.FromResult(ChannelHistory(channelId));
+    }
+
+    private sealed class ManualClock : TimeProvider
+    {
+        private readonly object _sync = new();
+        private readonly List<ManualTimer> _timers = [];
+        private long _timestamp;
+
+        public override long TimestampFrequency => TimeSpan.TicksPerSecond;
+
+        public override long GetTimestamp() => Volatile.Read(ref _timestamp);
+
+        public override DateTimeOffset GetUtcNow() => DateTimeOffset.FromUnixTimeSeconds(1_700_000_000)
+            .AddTicks(Volatile.Read(ref _timestamp));
+
+        internal void Advance(TimeSpan delta)
+        {
+            long now = Interlocked.Add(ref _timestamp, delta.Ticks);
+            List<ManualTimer> ready = [];
+            lock (_sync)
+            {
+                for (int i = _timers.Count - 1; i >= 0; i--)
+                {
+                    if (_timers[i].IsDue(now))
+                    {
+                        ready.Add(_timers[i]);
+                        _timers.RemoveAt(i);
+                    }
+                }
+            }
+            foreach (var timer in ready)
+                timer.Fire();
+        }
+
+        public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period)
+        {
+            long dueAt = dueTime == Timeout.InfiniteTimeSpan
+                ? long.MaxValue
+                : Volatile.Read(ref _timestamp) + dueTime.Ticks;
+            var timer = new ManualTimer(this, callback, state, dueAt);
+            lock (_sync)
+            {
+                if (dueAt <= Volatile.Read(ref _timestamp))
+                    timer.Fire();
+                else if (dueAt != long.MaxValue)
+                    _timers.Add(timer);
+            }
+            return timer;
+        }
+
+        private void Remove(ManualTimer timer)
+        {
+            lock (_sync)
+                _timers.Remove(timer);
+        }
+
+        private sealed class ManualTimer(ManualClock owner, TimerCallback callback, object? state, long dueAt) : ITimer
+        {
+            private long _dueAt = dueAt;
+            private bool _disposed;
+
+            internal bool IsDue(long now) => !_disposed && now >= _dueAt;
+
+            internal void Fire()
+            {
+                if (!_disposed)
+                    callback(state);
+            }
+
+            public bool Change(TimeSpan dueTime, TimeSpan period)
+            {
+                lock (owner._sync)
+                {
+                    if (_disposed)
+                        return false;
+                    _dueAt = dueTime == Timeout.InfiniteTimeSpan
+                        ? long.MaxValue
+                        : Volatile.Read(ref owner._timestamp) + dueTime.Ticks;
+                    if (_dueAt == long.MaxValue)
+                        owner._timers.Remove(this);
+                    else if (!owner._timers.Contains(this))
+                        owner._timers.Add(this);
+                    return true;
+                }
+            }
+
+            public void Dispose()
+            {
+                _disposed = true;
+                owner.Remove(this);
+            }
+
+            public ValueTask DisposeAsync()
+            {
+                Dispose();
+                return ValueTask.CompletedTask;
+            }
+        }
     }
 }

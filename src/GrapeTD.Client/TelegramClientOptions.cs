@@ -30,4 +30,10 @@ public sealed class TelegramClientOptions
     public CallManagerOptions? Calls { get; init; }
     /// <summary>Enables managed Secret Chats with a device-local store and durable event consumer.</summary>
     public SecretChatOptions? SecretChats { get; init; }
+    /// <summary>
+    /// Routes heavy read-only background queries (dialogs, history, search, full profiles) onto a
+    /// dedicated <c>DcRole.Background</c> connection on the home DC so large responses do not
+    /// head-of-line block interactive sends and updates.
+    /// </summary>
+    public bool IsolateBackgroundTraffic { get; init; } = true;
 }

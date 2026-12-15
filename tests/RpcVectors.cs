@@ -65,6 +65,10 @@ internal static class RpcVectors
         await LateDecodeFailureIsReportedAsync();
         await ActivityRecordsCorrelationAsync();
         await DisposeSettlesOutstandingCallsAsync();
+        await PriorityMethodsOvertakeBackgroundPreservingFifoAsync();
+        await PongTimeoutDetachesSilentLinkAsync();
+        await AckCoalescingPiggybacksAndBatchesAsync();
+        await PongIdMatchesAndUpdatesSmoothedRttAsync();
     }
 
     // ------------------------------------------------------------------ cases
@@ -717,6 +721,185 @@ internal static class RpcVectors
         await session.DisposeAsync();
     }
 
+    private static async Task PriorityMethodsOvertakeBackgroundPreservingFifoAsync()
+    {
+        Harness harness = Harness.Start(new HarnessSettings { OutboundCapacity = 1, HoldWrites = true });
+        await using MtSession session = harness.Session;
+
+        _ = session.InvokeAsync("test.blocker1", 201, Tl(0x01, 1), ReadInt, TimeSpan.FromSeconds(60)).AsTask();
+        await harness.Link.WaitForWriteStartAsync();
+        _ = session.InvokeAsync("test.blocker2", 202, Tl(0x02, 2), ReadInt, TimeSpan.FromSeconds(60)).AsTask();
+
+        byte[] bg1 = Tl(0x10, 10);
+        byte[] bg2 = Tl(0x11, 11);
+        byte[] prio1 = Tl(0x20, 20);
+        byte[] prio2 = Tl(0x21, 21);
+
+        _ = session.InvokeAsync("messages.getDialogs", 203, bg1, ReadInt, TimeSpan.FromSeconds(60)).AsTask();
+        _ = session.InvokeAsync("messages.getDialogs", 204, bg2, ReadInt, TimeSpan.FromSeconds(60)).AsTask();
+        _ = session.InvokeAsync("messages.sendMessage", 205, prio1, ReadInt, TimeSpan.FromSeconds(60)).AsTask();
+        _ = session.InvokeAsync("messages.sendMessage", 206, prio2, ReadInt, TimeSpan.FromSeconds(60)).AsTask();
+
+        await WaitForAsync(() => session.QueuedCountForTest == 4);
+        harness.Link.ReleaseWrites();
+
+        Decoded sent2 = Decode(await harness.Link.SentAtAsync(2));
+        Decoded sent3 = Decode(await harness.Link.SentAtAsync(3));
+        Decoded sent4 = Decode(await harness.Link.SentAtAsync(4));
+        Decoded sent5 = Decode(await harness.Link.SentAtAsync(5));
+
+        Require(sent2.OuterBody.AsSpan().SequenceEqual(prio1), "First priority method did not overtake background methods.");
+        Require(sent3.OuterBody.AsSpan().SequenceEqual(prio2), "Second priority method did not preserve FIFO among priority methods.");
+        Require(sent4.OuterBody.AsSpan().SequenceEqual(bg1), "First background method did not follow priority methods.");
+        Require(sent5.OuterBody.AsSpan().SequenceEqual(bg2), "Second background method did not preserve FIFO.");
+    }
+
+    private static async Task PongTimeoutDetachesSilentLinkAsync()
+    {
+        Harness harness = Harness.Start();
+        await using MtSession session = harness.Session;
+        int detached = 0;
+        session.LinkDetached += () => Interlocked.Increment(ref detached);
+
+        // First tick sends ping_delay_disconnect.
+        harness.Clock.Advance(TimeSpan.FromSeconds(1));
+        session.PulseDeadline();
+        Decoded ping = Decode(await harness.Link.NextSentAsync());
+        Require(BinaryPrimitives.ReadUInt32LittleEndian(ping.Body) == 0xF3427B8C,
+            "Keep-alive tick did not send ping_delay_disconnect.");
+
+        // No pong arrives within PongTimeout (10s) -> link detaches and LinkDetached fires.
+        harness.Clock.Advance(TimeSpan.FromSeconds(10));
+        session.PulseDeadline();
+        await WaitForAsync(() => !session.IsConnected && Volatile.Read(ref detached) == 1);
+    }
+
+    private static async Task AckCoalescingPiggybacksAndBatchesAsync()
+    {
+        // Part 1: Piggyback msgs_ack into msg_container with next RPC.
+        Harness harness = Harness.Start(new HarnessSettings
+        {
+            AckCoalescingDelay = TimeSpan.FromMilliseconds(200),
+            AckFlushThreshold = 4,
+        });
+        await using MtSession session = harness.Session;
+
+        long serverMsg1 = ServerId(0x03);
+        await harness.Link.DeliverAsync(ServerFrame(serverMsg1, 1, Tl(0xC0FFEE, 1)));
+        await harness.WaitForMessagesAsync(1);
+        Require(harness.Link.SentCount == 0, "With AckCoalescingDelay > 0, ACK must not flush immediately below threshold.");
+
+        byte[] query = Tl(0x01020304, 99);
+        Task<int> call = session.InvokeAsync("test.piggyback", 210, query, ReadInt, TimeSpan.FromSeconds(30)).AsTask();
+        Decoded containerFrame = Decode(await harness.Link.NextSentAsync());
+        Require(harness.Link.SentCount == 1, "Piggybacked ACK must travel in the same frame as the RPC.");
+        Require(BinaryPrimitives.ReadUInt32LittleEndian(containerFrame.Body) == ContainerId,
+            "Piggybacked RPC + ACK must be wrapped in msg_container.");
+        Require((containerFrame.SeqNo & 1) == 0, "Outer msg_container must use an even seqno.");
+
+        var reader = new TlReader(containerFrame.Body);
+        Require(reader.ReadUInt32() == ContainerId, "Expected msg_container constructor.");
+        Require(reader.ReadInt32() == 2, "Expected 2 inner messages (RPC + msgs_ack).");
+        long rpcInnerId = reader.ReadInt64();
+        int rpcInnerSeq = reader.ReadInt32();
+        int rpcLen = reader.ReadInt32();
+        byte[] rpcBody = reader.ReadRaw(rpcLen).ToArray();
+        Require(rpcBody.AsSpan().SequenceEqual(query) && (rpcInnerSeq & 1) == 1,
+            "First container entry must be the RPC with odd seqno.");
+
+        long ackInnerId = reader.ReadInt64();
+        int ackInnerSeq = reader.ReadInt32();
+        int ackLen = reader.ReadInt32();
+        byte[] ackBody = reader.ReadRaw(ackLen).ToArray();
+        Require(ackInnerId > rpcInnerId && containerFrame.MessageId > ackInnerId,
+            "Container message IDs must be strictly ascending and below outer msg_id.");
+        Require((ackInnerSeq & 1) == 0, "Inner msgs_ack must have even seqno.");
+        var ackReader = new TlReader(ackBody);
+        Require(ackReader.ReadUInt32() == AckId && ackReader.ReadUInt32() == VectorId && ackReader.ReadCount(8) == 1 && ackReader.ReadInt64() == serverMsg1,
+            "Piggybacked msgs_ack must contain the buffered server message ID.");
+
+        // Complete the piggybacked RPC.
+        await harness.Link.DeliverAsync(ServerFrame(ServerId(0x05), 3, RpcResult(rpcInnerId, Tl(0x2A, 77))));
+        Require(await call.WaitAsync(Guard) == 77, "Piggybacked RPC did not settle.");
+
+        // Part 2: Without another RPC, ACKs batch and flush after AckCoalescingDelay on tick.
+        long serverMsg2 = ServerId(0x05);
+        long serverMsg3 = ServerId(0x07);
+        await harness.Link.DeliverAsync(ServerFrame(serverMsg3, 5, Tl(0xC0FFEE, 2)));
+        await harness.WaitForMessagesAsync(2);
+        Require(harness.Link.SentCount == 1, "ACKs must still be held before coalescing window elapses.");
+
+        harness.Clock.Advance(TimeSpan.FromMilliseconds(200));
+        session.PulseDeadline();
+        Decoded batchAck = Decode(await harness.Link.SentAtAsync(1));
+        var batchReader = new TlReader(batchAck.Body);
+        Require(batchReader.ReadUInt32() == AckId && batchReader.ReadUInt32() == VectorId && batchReader.ReadCount(8) == 2,
+            "Coalesced ACKs must flush as a single batch after AckCoalescingDelay.");
+        long idA = batchReader.ReadInt64();
+        long idB = batchReader.ReadInt64();
+        Require(idA == serverMsg2 && idB == serverMsg3, "Batched msgs_ack must contain both server message IDs.");
+    }
+
+    private static async Task PongIdMatchesAndUpdatesSmoothedRttAsync()
+    {
+        Harness harness = Harness.Start();
+        await using MtSession session = harness.Session;
+        Require(session.SmoothedRtt is null, "SmoothedRtt must start as null before any pong sample.");
+
+        // Trigger first ping_delay_disconnect.
+        harness.Clock.Advance(TimeSpan.FromSeconds(1));
+        session.PulseDeadline();
+        Decoded ping1 = Decode(await harness.Link.NextSentAsync());
+        var pingReader1 = new TlReader(ping1.Body);
+        Require(pingReader1.ReadUInt32() == 0xF3427B8C, "Expected ping_delay_disconnect.");
+        long pingId1 = pingReader1.ReadInt64();
+
+        // Deliver a pong with a foreign ping_id at +50ms -> must NOT update SmoothedRtt.
+        harness.Clock.Advance(TimeSpan.FromMilliseconds(50));
+        await harness.Link.DeliverAsync(ServerFrame(ServerId(0x03), 0, PongBody(ping1.MessageId, pingId1 ^ 0x1234)));
+        // Deliver a second frame so we know the actor processed the foreign pong.
+        await harness.Link.DeliverAsync(ServerFrame(ServerId(0x05), 0, Tl(0xC0FFEE, 1)));
+        await harness.WaitForMessagesAsync(1);
+        Require(session.SmoothedRtt is null, "A pong with a foreign ping_id must not update SmoothedRtt.");
+
+        // Deliver the matching pong at +120ms total (+70ms more).
+        harness.Clock.Advance(TimeSpan.FromMilliseconds(70));
+        await harness.Link.DeliverAsync(ServerFrame(ServerId(0x07), 0, PongBody(ping1.MessageId, pingId1)));
+        await WaitForAsync(() => session.SmoothedRtt is not null);
+        Require(session.SmoothedRtt == TimeSpan.FromMilliseconds(120),
+            $"First matched pong must set SmoothedRtt to 120ms (got {session.SmoothedRtt}).");
+
+        // Trigger a second ping after PingInterval (45s), respond in 200ms -> EWMA = (120*3 + 200)/4 = 140ms.
+        harness.Clock.Advance(TimeSpan.FromSeconds(45));
+        session.PulseDeadline();
+        Decoded ping2 = Decode(await harness.Link.SentAtAsync(1));
+        var pingReader2 = new TlReader(ping2.Body);
+        Require(pingReader2.ReadUInt32() == 0xF3427B8C, "Expected second ping_delay_disconnect.");
+        long pingId2 = pingReader2.ReadInt64();
+
+        harness.Clock.Advance(TimeSpan.FromMilliseconds(200));
+        await harness.Link.DeliverAsync(ServerFrame(ServerId(0x09), 0, PongBody(ping2.MessageId, pingId2)));
+        await WaitForAsync(() => session.SmoothedRtt == TimeSpan.FromMilliseconds(140));
+
+        // Verify adaptive PongTimeout: clamp(140ms * 6, 6s, 15s) = 6s (shorter than default 10s).
+        harness.Clock.Advance(TimeSpan.FromSeconds(45));
+        session.PulseDeadline();
+        _ = await harness.Link.SentAtAsync(2);
+        harness.Clock.Advance(TimeSpan.FromSeconds(6));
+        session.PulseDeadline();
+        await WaitForAsync(() => !session.IsConnected);
+    }
+
+    private static byte[] PongBody(long msgId, long pingId)
+    {
+        byte[] buffer = new byte[20];
+        var writer = new TlWriter(buffer);
+        writer.WriteUInt32(0x347773C5);
+        writer.WriteInt64(msgId);
+        writer.WriteInt64(pingId);
+        return buffer;
+    }
+
     private static async Task ExpectUnknownAsync(Task<int> call, long operationId)
     {
         try
@@ -1066,6 +1249,10 @@ internal static class RpcVectors
 
         /// <summary>Initial server-minus-local clock offset; a large deviation drives codes 16 and 17.</summary>
         internal long ClockOffsetSeconds { get; init; } = ClockOffset;
+
+        internal TimeSpan AckCoalescingDelay { get; init; } = TimeSpan.Zero;
+
+        internal int AckFlushThreshold { get; init; } = 16;
     }
 
     /// <summary>Session, scripted link, manual clock and a thread-safe capture of handler callbacks.</summary>
@@ -1101,6 +1288,8 @@ internal static class RpcVectors
                 SessionIdOverride = SessionId,
                 UsePeriodicDeadlineTimer = false,
                 OutboundCapacity = settings.OutboundCapacity,
+                AckCoalescingDelay = settings.AckCoalescingDelay,
+                AckFlushThreshold = settings.AckFlushThreshold,
                 LateResultRetention = TimeSpan.FromSeconds(30),
                 ResultHandler = harness.OnResult,
                 IncomingMessageHandler = harness.OnMessage,

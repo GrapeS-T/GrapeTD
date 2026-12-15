@@ -40,10 +40,20 @@ public sealed class UpdateEngine : IAsyncDisposable
     private readonly SemaphoreSlim _channelDifferenceGate = new(1, 1);
     private static readonly TimeSpan ChannelDifferenceInterval = TimeSpan.FromMilliseconds(500);
     private long? _lastChannelDifference;
+    private long _priorityChannelId;
+
+    /// <summary>
+    /// Marks one open channel as latency-critical so its <c>updates.getChannelDifference</c> calls
+    /// bypass the background <c>ChannelDifferenceInterval</c> pacing gate. Pass <see langword="null"/> to clear.
+    /// </summary>
+    public void SetPriorityChannel(long? channelId) =>
+        Volatile.Write(ref _priorityChannelId, channelId is > 0 ? channelId.Value : 0);
     private readonly CancellationTokenSource _dispose = new();
     private readonly List<UpdateEngineNotice> _pendingNotices = [];
     private readonly Queue<UpdatesEnvelope> _globalBuffer = new();
     private readonly Queue<UpdatesEnvelope> _startBuffer = new();
+    private readonly List<UpdateEvent> _globalReorderBuffer = [];
+    private ITimer? _globalReorderTimer;
     private readonly AutoAckSequence _autoGlobalPts = new() { Scope = UpdateScope.GlobalPts };
     private readonly AutoAckSequence _autoGlobalQts = new() { Scope = UpdateScope.GlobalQts };
 
@@ -112,6 +122,9 @@ public sealed class UpdateEngine : IAsyncDisposable
             _globalGap = false;
             _globalDecodeFailed = false;
             _globalBufferOverflow = false;
+            ClearGlobalReorderLocked();
+            foreach (var channel in _channels.Values)
+                ClearChannelReorderLocked(channel);
             _channels.Clear();
             _channelLru.Clear();
 
@@ -430,6 +443,68 @@ public sealed class UpdateEngine : IAsyncDisposable
         FlushNotices();
     }
 
+    /// <summary>
+    /// Advances global <c>pts</c> from an RPC result such as <c>messages.affectedMessages</c> or
+    /// <c>messages.affectedHistory</c> that does not emit an echo update on the calling session.
+    /// </summary>
+    public void AcceptGlobalPts(int pts, int ptsCount)
+    {
+        if (pts <= 0 || ptsCount <= 0)
+            return;
+        lock (_gate)
+        {
+            if (_disposed || !_baselineReady || _globalGap)
+                return;
+            long expected = (long)_globalEngine.Pts + ptsCount;
+            if (pts < expected)
+                return;
+            if (pts > expected)
+            {
+                StartGlobalGapLocked();
+                return;
+            }
+            _globalEngine = _globalEngine with { Pts = pts };
+            DrainGlobalReorderLocked();
+            if (!_autoGlobalPts.Blocked && _autoGlobalPts.Pending == 0)
+                CoverAutoAckLocked(_autoGlobalPts, _globalEngine.Pts);
+            CommitGlobalAutoAckLocked();
+        }
+        FlushNotices();
+    }
+
+    /// <summary>
+    /// Advances a channel's <c>pts</c> from an RPC result such as <c>channels.deleteMessages</c>
+    /// that does not emit an echo update on the calling session.
+    /// </summary>
+    public void AcceptChannelPts(long channelId, int pts, int ptsCount)
+    {
+        if (channelId <= 0 || pts <= 0 || ptsCount <= 0)
+            return;
+        lock (_gate)
+        {
+            if (_disposed || !_baselineReady)
+                return;
+            if (!_channels.TryGetValue(channelId, out var channel) || channel.Gap || channel.RequiresReset || channel.Broken)
+                return;
+            long expected = (long)channel.Pts + ptsCount;
+            if (pts < expected)
+                return;
+            if (pts > expected)
+            {
+                StartChannelGapLocked(channel);
+                return;
+            }
+            channel.Pts = pts;
+            DrainChannelReorderLocked(channel);
+            if (!channel.AutoAck.Blocked && channel.AutoAck.Pending == 0)
+            {
+                CoverAutoAckLocked(channel.AutoAck, channel.Pts);
+                TryCommitAutoAckLocked(channel.AutoAck);
+            }
+        }
+        FlushNotices();
+    }
+
     /// <summary>Explicitly adopts a server state as the new global base point.</summary>
     public void SeedGlobal(GlobalCursors cursors)
     {
@@ -445,6 +520,7 @@ public sealed class UpdateEngine : IAsyncDisposable
             _globalBuffer.Clear();
             _globalBufferedEvents = 0;
             _globalBufferOverflow = false;
+            ClearGlobalReorderLocked();
             _baselineReady = true;
             ReplayStartBufferLocked();
         }
@@ -470,6 +546,7 @@ public sealed class UpdateEngine : IAsyncDisposable
             _globalBuffer.Clear();
             _globalBufferedEvents = 0;
             _globalBufferOverflow = false;
+            ClearGlobalReorderLocked();
             _baselineReady = true;
             ReplayStartBufferLocked();
         }
@@ -579,6 +656,9 @@ public sealed class UpdateEngine : IAsyncDisposable
             pending = PendingRecoveryLocked();
             subscriptions = [.. _subscriptions];
             _subscriptions.Clear();
+            ClearGlobalReorderLocked();
+            foreach (var channel in _channels.Values)
+                ClearChannelReorderLocked(channel);
             _channels.Clear();
             _channelLru.Clear();
             _globalBuffer.Clear();
@@ -690,6 +770,15 @@ public sealed class UpdateEngine : IAsyncDisposable
         {
             if (!_applyingDifference)
             {
+                if (_options.ReorderGracePeriod > TimeSpan.Zero
+                    && pts - expected <= _options.ReorderMaxPtsDelta
+                    && _globalReorderBuffer.Count < _options.GlobalLiveBufferCapacity)
+                {
+                    InsertSortedByPts(_globalReorderBuffer, update);
+                    _globalReorderTimer ??= _options.TimeProvider.CreateTimer(
+                        OnGlobalReorderTimeout, null, _options.ReorderGracePeriod, Timeout.InfiniteTimeSpan);
+                    return;
+                }
                 StartGlobalGapLocked();
                 BufferGlobalLocked(update);
                 return;
@@ -701,6 +790,8 @@ public sealed class UpdateEngine : IAsyncDisposable
         }
         _globalEngine = _globalEngine with { Pts = pts };
         DeliverLocked(update);
+        if (!_applyingDifference)
+            DrainGlobalReorderLocked();
     }
 
     private void ApplyGlobalQtsLocked(UpdateEvent update, int qts, int count)
@@ -765,6 +856,16 @@ public sealed class UpdateEngine : IAsyncDisposable
             return;
         if (cursor.Pts > expected)
         {
+            if (!_applyingDifference
+                && _options.ReorderGracePeriod > TimeSpan.Zero
+                && cursor.Pts - expected <= _options.ReorderMaxPtsDelta
+                && channel.ReorderBuffer.Count < _options.ChannelLiveBufferCapacity)
+            {
+                InsertSortedByPts(channel.ReorderBuffer, update);
+                channel.ReorderTimer ??= _options.TimeProvider.CreateTimer(
+                    OnChannelReorderTimeout, channel.ChannelId, _options.ReorderGracePeriod, Timeout.InfiniteTimeSpan);
+                return;
+            }
             // A channel sequence is independent of the global one: opening its own gap is the
             // correct reaction even inside a global difference, whose interval says nothing about
             // this channel's pts.
@@ -774,6 +875,8 @@ public sealed class UpdateEngine : IAsyncDisposable
         }
         channel.Pts = cursor.Pts;
         DeliverLocked(update);
+        if (!_applyingDifference)
+            DrainChannelReorderLocked(channel);
     }
 
     private void DeliverLocked(UpdateEvent update)
@@ -1004,6 +1107,7 @@ public sealed class UpdateEngine : IAsyncDisposable
     private void StartGlobalGapLocked()
     {
         _globalGap = true;
+        EscalateGlobalReorderLocked();
         EnsureGlobalRecoveryLocked();
     }
 
@@ -1011,7 +1115,153 @@ public sealed class UpdateEngine : IAsyncDisposable
     {
         channel.Gap = true;
         channel.EpisodeOpen = true;
+        EscalateChannelReorderLocked(channel);
         EnsureChannelRecoveryLocked(channel.ChannelId);
+    }
+
+    private static void InsertSortedByPts(List<UpdateEvent> buffer, UpdateEvent update)
+    {
+        int pts = update.Cursor.Pts;
+        int index = buffer.Count;
+        while (index > 0 && buffer[index - 1].Cursor.Pts > pts)
+            index--;
+        buffer.Insert(index, update);
+    }
+
+    private void DrainGlobalReorderLocked()
+    {
+        while (_globalReorderBuffer.Count > 0)
+        {
+            var next = _globalReorderBuffer[0];
+            long nextExpected = (long)_globalEngine.Pts + next.Cursor.PtsCount;
+            if (next.Cursor.Pts < nextExpected)
+            {
+                _globalReorderBuffer.RemoveAt(0);
+                continue;
+            }
+            if (next.Cursor.Pts == nextExpected)
+            {
+                _globalReorderBuffer.RemoveAt(0);
+                _globalEngine = _globalEngine with { Pts = next.Cursor.Pts };
+                DeliverLocked(next);
+                continue;
+            }
+            break;
+        }
+        if (_globalReorderBuffer.Count == 0 && _globalReorderTimer is not null)
+        {
+            _globalReorderTimer.Dispose();
+            _globalReorderTimer = null;
+        }
+    }
+
+    private void ClearGlobalReorderLocked()
+    {
+        _globalReorderBuffer.Clear();
+        if (_globalReorderTimer is not null)
+        {
+            _globalReorderTimer.Dispose();
+            _globalReorderTimer = null;
+        }
+    }
+
+    private void EscalateGlobalReorderLocked()
+    {
+        if (_globalReorderTimer is not null)
+        {
+            _globalReorderTimer.Dispose();
+            _globalReorderTimer = null;
+        }
+        if (_globalReorderBuffer.Count == 0)
+            return;
+        var held = _globalReorderBuffer.ToArray();
+        _globalReorderBuffer.Clear();
+        BufferGlobalEventsLocked(held);
+    }
+
+    private void OnGlobalReorderTimeout(object? _)
+    {
+        lock (_gate)
+        {
+            if (_disposed)
+                return;
+            if (_globalReorderBuffer.Count == 0)
+            {
+                ClearGlobalReorderLocked();
+                return;
+            }
+            StartGlobalGapLocked();
+        }
+        FlushNotices();
+    }
+
+    private void DrainChannelReorderLocked(ChannelState channel)
+    {
+        while (channel.ReorderBuffer.Count > 0)
+        {
+            var next = channel.ReorderBuffer[0];
+            long nextExpected = (long)channel.Pts + next.Cursor.PtsCount;
+            if (next.Cursor.Pts < nextExpected)
+            {
+                channel.ReorderBuffer.RemoveAt(0);
+                continue;
+            }
+            if (next.Cursor.Pts == nextExpected)
+            {
+                channel.ReorderBuffer.RemoveAt(0);
+                channel.Pts = next.Cursor.Pts;
+                DeliverLocked(next);
+                continue;
+            }
+            break;
+        }
+        if (channel.ReorderBuffer.Count == 0 && channel.ReorderTimer is not null)
+        {
+            channel.ReorderTimer.Dispose();
+            channel.ReorderTimer = null;
+        }
+    }
+
+    private static void ClearChannelReorderLocked(ChannelState channel)
+    {
+        channel.ReorderBuffer.Clear();
+        if (channel.ReorderTimer is not null)
+        {
+            channel.ReorderTimer.Dispose();
+            channel.ReorderTimer = null;
+        }
+    }
+
+    private void EscalateChannelReorderLocked(ChannelState channel)
+    {
+        if (channel.ReorderTimer is not null)
+        {
+            channel.ReorderTimer.Dispose();
+            channel.ReorderTimer = null;
+        }
+        if (channel.ReorderBuffer.Count == 0)
+            return;
+        var held = channel.ReorderBuffer.ToArray();
+        channel.ReorderBuffer.Clear();
+        foreach (var ev in held)
+            BufferChannelLocked(channel, ev);
+    }
+
+    private void OnChannelReorderTimeout(object? state)
+    {
+        long channelId = (long)state!;
+        lock (_gate)
+        {
+            if (_disposed || !_channels.TryGetValue(channelId, out var channel))
+                return;
+            if (channel.ReorderBuffer.Count == 0)
+            {
+                ClearChannelReorderLocked(channel);
+                return;
+            }
+            StartChannelGapLocked(channel);
+        }
+        FlushNotices();
     }
 
     private void BufferChannelLocked(ChannelState channel, UpdateEvent update)
@@ -1069,7 +1319,7 @@ public sealed class UpdateEngine : IAsyncDisposable
         while (candidate is not null)
         {
             var state = _channels[candidate.Value];
-            if (state.Pts == state.AckPts && !state.Gap && !state.Broken && !state.RequiresReset)
+            if (state.Pts == state.AckPts && !state.Gap && !state.Broken && !state.RequiresReset && state.ReorderBuffer.Count == 0)
             {
                 _channels.Remove(candidate.Value);
                 _channelLru.Remove(candidate);
@@ -1267,6 +1517,7 @@ public sealed class UpdateEngine : IAsyncDisposable
         RebaseGlobalAutoAckLocked();
         _globalBufferOverflow = false;
         _globalBufferedEvents = 0;
+        AddNoticeLocked(new UpdateEngineNotice(UpdateNoticeKind.GlobalResetApplied));
         return DrainGlobalBufferLocked();
     }
 
@@ -1337,19 +1588,22 @@ public sealed class UpdateEngine : IAsyncDisposable
     private async ValueTask<ChannelDifferenceResult> ReadChannelDifferenceAsync(long channelId, int pts,
         CancellationToken token)
     {
-        await _channelDifferenceGate.WaitAsync(token).ConfigureAwait(false);
-        try
+        if (channelId != Volatile.Read(ref _priorityChannelId))
         {
-            var clock = _options.TimeProvider;
-            if (_lastChannelDifference is { } last)
+            await _channelDifferenceGate.WaitAsync(token).ConfigureAwait(false);
+            try
             {
-                var delay = ChannelDifferenceInterval - clock.GetElapsedTime(last);
-                if (delay > TimeSpan.Zero)
-                    await Task.Delay(delay, clock, token).ConfigureAwait(false);
+                var clock = _options.TimeProvider;
+                if (_lastChannelDifference is { } last)
+                {
+                    var delay = ChannelDifferenceInterval - clock.GetElapsedTime(last);
+                    if (delay > TimeSpan.Zero)
+                        await Task.Delay(delay, clock, token).ConfigureAwait(false);
+                }
+                _lastChannelDifference = clock.GetTimestamp();
             }
-            _lastChannelDifference = clock.GetTimestamp();
+            finally { _channelDifferenceGate.Release(); }
         }
-        finally { _channelDifferenceGate.Release(); }
 
         return await _backend.GetChannelDifferenceAsync(channelId, pts, _options.DifferenceSliceLimit, token)
             .ConfigureAwait(false);
@@ -1969,6 +2223,9 @@ public sealed class UpdateEngine : IAsyncDisposable
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(options.CheckpointPeerLimit);
         if (options.RetryDelay < TimeSpan.Zero)
             throw new ArgumentOutOfRangeException(nameof(options), "RetryDelay must not be negative.");
+        if (options.ReorderGracePeriod < TimeSpan.Zero)
+            throw new ArgumentOutOfRangeException(nameof(options), "ReorderGracePeriod must not be negative.");
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(options.ReorderMaxPtsDelta);
     }
 
     private enum GlobalStep
@@ -2003,6 +2260,10 @@ public sealed class UpdateEngine : IAsyncDisposable
         public LinkedListNode<long>? LruNode { get; set; }
 
         public Queue<UpdateEvent> Buffer { get; } = new();
+
+        public List<UpdateEvent> ReorderBuffer { get; } = [];
+
+        public ITimer? ReorderTimer { get; set; }
     }
 
     private sealed class HandlerToken(CancellationTokenSource stop,

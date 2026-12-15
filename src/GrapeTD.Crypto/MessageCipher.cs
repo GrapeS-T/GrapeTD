@@ -35,6 +35,25 @@ public sealed class MessageCipher : IDisposable
         _hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
     }
 
+    /// <summary>Returns the exact byte length of the encrypted output for <paramref name="cleartextLength"/> bytes of cleartext.</summary>
+    public static int GetEncryptedLength(int cleartextLength)
+    {
+        if (cleartextLength < 32)
+            throw new ArgumentException("MTProto cleartext must contain the 32-byte message header.", nameof(cleartextLength));
+        int padding = 16 - (cleartextLength & 15);
+        if (padding < 12)
+            padding += 16;
+        return checked(ExternalHeaderLength + cleartextLength + padding);
+    }
+
+    /// <summary>Returns the exact byte length of the decrypted plaintext for <paramref name="payloadLength"/> bytes of payload.</summary>
+    public static int GetDecryptedLength(int payloadLength)
+    {
+        if (payloadLength < ExternalHeaderLength + 48 || ((payloadLength - ExternalHeaderLength) & 15) != 0)
+            throw new InvalidDataException("MTProto payload has an invalid length.");
+        return payloadLength - ExternalHeaderLength;
+    }
+
     /// <summary>
     /// Encrypts a caller-supplied message header and body, adding MTProto 2.0 padding, and
     /// returns the complete external header, message key, and ciphertext.
@@ -42,33 +61,42 @@ public sealed class MessageCipher : IDisposable
     public byte[] Encrypt(ReadOnlySpan<byte> cleartext)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
-        if (cleartext.Length < 32)
-            throw new ArgumentException("MTProto cleartext must contain the 32-byte message header.", nameof(cleartext));
+        int totalLength = GetEncryptedLength(cleartext.Length);
+        byte[] payload = new byte[totalLength];
+        Encrypt(cleartext, payload);
+        return payload;
+    }
 
-        int padding = 16 - (cleartext.Length & 15);
-        if (padding < 12)
-            padding += 16;
+    /// <summary>
+    /// Encrypts <paramref name="cleartext"/> into <paramref name="destination"/> without allocating,
+    /// returning the number of bytes written.
+    /// </summary>
+    public int Encrypt(ReadOnlySpan<byte> cleartext, Span<byte> destination)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        int totalLength = GetEncryptedLength(cleartext.Length);
+        if (destination.Length < totalLength)
+            throw new ArgumentException("Destination buffer is too small for the encrypted MTProto payload.", nameof(destination));
 
-        byte[] payload = new byte[ExternalHeaderLength + cleartext.Length + padding];
+        Span<byte> output = destination[..totalLength];
         try
         {
-            _authKeyId.CopyTo(payload, 0);
-            var plaintext = payload.AsSpan(ExternalHeaderLength);
+            _authKeyId.CopyTo(output);
+            var plaintext = output[ExternalHeaderLength..];
             cleartext.CopyTo(plaintext);
             RandomNumberGenerator.Fill(plaintext[cleartext.Length..]);
 
             Span<byte> msgKey = stackalloc byte[MsgKeyLength];
             ComputeMsgKey(_authKey.AsSpan(88, 32), plaintext, msgKey);
-            msgKey.CopyTo(payload.AsSpan(8, MsgKeyLength));
+            msgKey.CopyTo(output.Slice(8, MsgKeyLength));
 
             DeriveKeyAndIv(msgKey, 0, _key, _iv);
-            _aes.Key = _key;
-            AesIge.Encrypt(_aes, plaintext, plaintext, _iv);
-            return payload;
+            AesIge.Encrypt(_key, plaintext, plaintext, _iv);
+            return totalLength;
         }
         catch
         {
-            CryptographicOperations.ZeroMemory(payload);
+            CryptographicOperations.ZeroMemory(output);
             throw;
         }
     }
@@ -81,24 +109,37 @@ public sealed class MessageCipher : IDisposable
     public byte[] Decrypt(ReadOnlySpan<byte> payload)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
-        if (payload.Length < ExternalHeaderLength + 48 || ((payload.Length - ExternalHeaderLength) & 15) != 0)
-            throw new InvalidDataException("MTProto payload has an invalid length.");
+        int plaintextLength = GetDecryptedLength(payload.Length);
+        byte[] plaintext = new byte[plaintextLength];
+        Decrypt(payload, plaintext);
+        return plaintext;
+    }
+
+    /// <summary>
+    /// Authenticates the message key and decrypts <paramref name="payload"/> into <paramref name="destination"/>
+    /// without allocating, returning the number of plaintext bytes written.
+    /// </summary>
+    public int Decrypt(ReadOnlySpan<byte> payload, Span<byte> destination)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        int plaintextLength = GetDecryptedLength(payload.Length);
+        if (destination.Length < plaintextLength)
+            throw new ArgumentException("Destination buffer is too small for the decrypted MTProto plaintext.", nameof(destination));
         if (!CryptographicOperations.FixedTimeEquals(payload[..8], _authKeyId))
             throw new CryptographicException("MTProto payload uses a different authorization key.");
 
         var msgKey = payload.Slice(8, MsgKeyLength);
-        byte[] plaintext = new byte[payload.Length - ExternalHeaderLength];
+        Span<byte> plaintext = destination[..plaintextLength];
         try
         {
             DeriveKeyAndIv(msgKey, 8, _key, _iv);
-            _aes.Key = _key;
-            AesIge.Decrypt(_aes, payload[ExternalHeaderLength..], plaintext, _iv);
+            AesIge.Decrypt(_key, payload[ExternalHeaderLength..], plaintext, _iv);
 
             Span<byte> expected = stackalloc byte[MsgKeyLength];
             ComputeMsgKey(_authKey.AsSpan(96, 32), plaintext, expected);
             if (!CryptographicOperations.FixedTimeEquals(expected, msgKey))
                 throw new CryptographicException("MTProto message key does not authenticate the payload.");
-            return plaintext;
+            return plaintextLength;
         }
         catch
         {

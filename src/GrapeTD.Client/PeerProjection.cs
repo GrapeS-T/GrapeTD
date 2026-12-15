@@ -34,7 +34,7 @@ public sealed partial class RawAccountClient
             case MessagesDialogsSlice value: SeedDialogChannels(value.Dialogs); MergeMessageContexts(value.Messages); break;
             case MessagesMessages value: MergeMessageContexts(value.Messages); break;
             case MessagesMessagesSlice value: MergeMessageContexts(value.Messages); break;
-            case MessagesChannelMessages value: MergeMessageContexts(value.Messages); break;
+            case MessagesChannelMessages value: SeedChannelMessages(value); MergeMessageContexts(value.Messages); break;
             case UpdatesDifference value: MergeMessageContexts(value.NewMessages); break;
             case UpdatesDifferenceSlice value: MergeMessageContexts(value.NewMessages); break;
             case UpdatesChannelDifference value: MergeMessageContexts(value.NewMessages); break;
@@ -47,6 +47,39 @@ public sealed partial class RawAccountClient
         foreach (var item in dialogs)
             if (item is Dialog { Peer: PeerChannel channel, Pts: int pts })
                 _updates.SeedChannel(channel.ChannelId, pts);
+    }
+
+    private void SeedChannelMessages(MessagesChannelMessages page)
+    {
+        if (page.Pts <= 0)
+            return;
+        foreach (var msg in page.Messages)
+        {
+            var peer = msg switch
+            {
+                Message m => m.PeerId,
+                MessageService s => s.PeerId,
+                MessageEmpty e => e.PeerId,
+                _ => null,
+            };
+            if (peer is PeerChannel channel)
+            {
+                _updates.SeedChannel(channel.ChannelId, page.Pts);
+                return;
+            }
+        }
+        long singleChannelId = 0;
+        foreach (var chat in page.Chats)
+        {
+            if (chat is Channel channel)
+            {
+                if (singleChannelId != 0 && singleChannelId != channel.Id)
+                    return;
+                singleChannelId = channel.Id;
+            }
+        }
+        if (singleChannelId > 0)
+            _updates.SeedChannel(singleChannelId, page.Pts);
     }
 
     private void MergeMessageContexts(MessageBase[] messages)

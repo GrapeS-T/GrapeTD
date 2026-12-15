@@ -110,6 +110,19 @@ public sealed partial class MtSession : IAsyncDisposable
             _timerTask = RunTimerAsync();
     }
 
+    /// <summary>Raised when an attached transport link detaches due to error, keep-alive timeout, or replacement.</summary>
+    public event Action? LinkDetached;
+
+    /// <summary>EWMA round-trip time measured from matched <c>ping_delay_disconnect</c>/<c>pong</c> exchanges, or <see langword="null"/> before the first sample.</summary>
+    public TimeSpan? SmoothedRtt
+    {
+        get
+        {
+            long ticks = Volatile.Read(ref _smoothedRttTicks);
+            return ticks >= 0 ? TimeSpan.FromTicks(ticks) : null;
+        }
+    }
+
     /// <summary>Connects the transport route in the options and starts the session actor.</summary>
     public static async ValueTask<MtSession> ConnectAsync(MtSessionOptions options,
         CancellationToken cancellationToken = default)
@@ -443,36 +456,43 @@ public sealed partial class MtSession : IAsyncDisposable
             await foreach (OutboundEnvelope envelope in _outbox.Reader.ReadAllAsync(_lifetime.Token)
                                .ConfigureAwait(false))
             {
-                if (envelope.Generation == deadGeneration)
-                    continue;
-                LinkSnapshot? snapshot = Volatile.Read(ref _linkSnapshot);
-                if (snapshot is null || snapshot.Generation != envelope.Generation)
-                    continue;
-
-                Exception? failure = null;
                 try
                 {
-                    await snapshot.Link.SendAsync(envelope.Payload, snapshot.CancellationToken).ConfigureAwait(false);
-                }
-                catch (OperationCanceledException) when (snapshot.CancellationToken.IsCancellationRequested)
-                {
-                    continue;
-                }
-                catch (Exception error)
-                {
-                    failure = error;
-                    deadGeneration = envelope.Generation;
-                }
+                    if (envelope.Generation == deadGeneration)
+                        continue;
+                    LinkSnapshot? snapshot = Volatile.Read(ref _linkSnapshot);
+                    if (snapshot is null || snapshot.Generation != envelope.Generation)
+                        continue;
 
-                try
-                {
-                    await _inbox.Writer
-                        .WriteAsync(new WriteCompletedCommand(envelope.Generation, envelope, failure), _lifetime.Token)
-                        .ConfigureAwait(false);
+                    Exception? failure = null;
+                    try
+                    {
+                        await snapshot.Link.SendAsync(envelope.Payload, snapshot.CancellationToken).ConfigureAwait(false);
+                    }
+                    catch (OperationCanceledException) when (snapshot.CancellationToken.IsCancellationRequested)
+                    {
+                        continue;
+                    }
+                    catch (Exception error)
+                    {
+                        failure = error;
+                        deadGeneration = envelope.Generation;
+                    }
+
+                    try
+                    {
+                        await _inbox.Writer
+                            .WriteAsync(new WriteCompletedCommand(envelope.Generation, envelope, failure), _lifetime.Token)
+                            .ConfigureAwait(false);
+                    }
+                    catch (ChannelClosedException)
+                    {
+                        break;
+                    }
                 }
-                catch (ChannelClosedException)
+                finally
                 {
-                    break;
+                    envelope.Return();
                 }
             }
         }
@@ -481,6 +501,11 @@ public sealed partial class MtSession : IAsyncDisposable
         }
         catch (ChannelClosedException)
         {
+        }
+        finally
+        {
+            while (_outbox.Reader.TryRead(out OutboundEnvelope? remaining))
+                remaining.Return();
         }
     }
 

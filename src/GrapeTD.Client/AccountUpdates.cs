@@ -152,6 +152,40 @@ public sealed partial class RawAccountClient
             EnsureUpdateRecoveryStarted();
         if (updates is not null)
             Deliver(updates);
+        else if (dc == HomeDcId)
+            ObserveAffectedGlobalPts(message.Method, message.Value);
+    }
+
+    private void ObserveAffectedGlobalPts(string method, object? value)
+    {
+        if (value is MessagesAffectedMessages { Pts: > 0, PtsCount: > 0 } affected &&
+            method is "messages.readHistory" or "messages.deleteMessages" or "messages.readMessageContents"
+                or "messages.readMentions" or "messages.readReactions")
+        {
+            _updates.AcceptGlobalPts(affected.Pts, affected.PtsCount);
+        }
+        else if (value is MessagesAffectedHistory { Pts: > 0, PtsCount: > 0 } affectedHistory &&
+            method == "messages.deleteHistory")
+        {
+            _updates.AcceptGlobalPts(affectedHistory.Pts, affectedHistory.PtsCount);
+        }
+    }
+
+    private void ObserveAffectedPeerPts(object method, object? result)
+    {
+        if (method is ChannelsDeleteMessages { Channel: InputChannel channel } &&
+            result is MessagesAffectedMessages { Pts: > 0, PtsCount: > 0 } chDeleted)
+        {
+            _updates.AcceptChannelPts(channel.ChannelId, chDeleted.Pts, chDeleted.PtsCount);
+        }
+        else if (method is MessagesUnpinAllMessages unpin &&
+            result is MessagesAffectedHistory { Pts: > 0, PtsCount: > 0 } unpinned)
+        {
+            if (unpin.Peer is InputPeerChannel ipc)
+                _updates.AcceptChannelPts(ipc.ChannelId, unpinned.Pts, unpinned.PtsCount);
+            else
+                _updates.AcceptGlobalPts(unpinned.Pts, unpinned.PtsCount);
+        }
     }
 
     private void OnSessionGap(int dc, MtSessionGap gap)

@@ -206,6 +206,19 @@ public sealed partial class RawAccountClient : IAsyncDisposable
             try
             {
                 await _flood.WaitAsync(dc, maximumFloodWait, budget, stop, method.Name).ConfigureAwait(false);
+                if (_offlineRpc is not null)
+                {
+                    string offlineRole = mode switch
+                    {
+                        DispatchMode.Login => OfflineRoles.Login,
+                        DispatchMode.Media => OfflineRoles.Media,
+                        _ => role == DcRole.Background ? OfflineRoles.Background : OfflineRoles.Ordinary,
+                    };
+                    TResult offlineResult = await InvokeOfflineAttemptAsync(method, dc, offlineRole, id, attempt,
+                        budget, cancellationToken, stop).ConfigureAwait(false);
+                    ObserveOfflineCompletion(method, dc, role, offlineResult);
+                    return (offlineResult, dc);
+                }
                 var session = await _sessions.GetAsync(new SessionKey(dc, role), stop).ConfigureAwait(false);
                 // Session opening may have overlapped another operation receiving a flood wait.
                 await _flood.WaitAsync(dc, maximumFloodWait, budget, stop, method.Name).ConfigureAwait(false);
@@ -263,6 +276,8 @@ public sealed partial class RawAccountClient : IAsyncDisposable
 
     private async ValueTask<MtSession> OpenSessionAsync(SessionKey key, CancellationToken lifetime)
     {
+        if (_offlineRpc is not null)
+            throw new InvalidOperationException("Offline TelegramClient cannot open network sessions.");
         using var deadline = new CancellationTokenSource(_options.DefaultTimeout, _options.TimeProvider);
         using var stop = CancellationTokenSource.CreateLinkedTokenSource(lifetime, deadline.Token);
         var budget = new RpcBudget(_options.TimeProvider, _options.DefaultTimeout);

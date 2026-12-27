@@ -6,5 +6,9 @@
     <ProjectReference Include="../GrapeTD.Storage/GrapeTD.Storage.csproj" />
     <ProjectReference Include="../GrapeTD.Updates/GrapeTD.Updates.csproj" />
     <InternalsVisibleTo Include="GrapeTD.Vectors" />
+    <InternalsVisibleTo Include="MandaGram.Core.Tests" />
+    <InternalsVisibleTo Include="MandaGram.Desktop.Tests" />
+    <InternalsVisibleTo Include="MandaGram.Agentor.Tests" />
+    <InternalsVisibleTo Include="MandaGram.Smoke" />
   </ItemGroup>
 </Project>

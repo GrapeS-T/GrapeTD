@@ -22,6 +22,7 @@ if (args.Length != 0)
             case "media": await MediaVectors.RunAsync(); break;
             case "auth": AuthorizationVectors.Run(); break;
             case "workflows": ClientWorkflowVectors.Run(); break;
+            case "offline": await OfflineClientVectors.RunAsync(); break;
             case "secret": SecretChatVectors.Run(); break;
             case "calls":
                 CallVectors.Run();
@@ -59,7 +60,8 @@ CallVectors.Run();
 await CallVectors.CheckMediaStartupAsync(overflow: false);
 await CallVectors.CheckMediaStartupAsync(overflow: true);
 await GroupCallVectors.RunAsync();
-Console.WriteLine("TL, service, API, crypto, RPC, client policy, transport, storage, Updates, media, authorization, workflow, secret chat and call vectors passed.");
+await OfflineClientVectors.RunAsync();
+Console.WriteLine("TL, service, API, crypto, RPC, client policy, transport, storage, Updates, media, authorization, workflow, offline, secret chat and call vectors passed.");
 return 0;
 
 static void CheckServiceCodecs()

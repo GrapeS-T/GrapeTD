@@ -167,11 +167,13 @@ public sealed partial class RawAccountClient
             }
             finally
             {
+                MarkOfflineDisposed();
                 await StopUpdatesAsync().ConfigureAwait(false);
             }
         }
         finally
         {
+            MarkOfflineDisposed();
             _peers.Clear();
             lock (_keysGate)
                 _keys.Clear();

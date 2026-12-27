@@ -46,6 +46,11 @@ public sealed partial class RawAccountClient
                     try
                     {
                         await _cdnFlood.WaitAsync(dcId, _options.MaximumFloodWait, budget, stop.Token).ConfigureAwait(false);
+                        if (_offlineRpc is not null)
+                        {
+                            return await InvokeOfflineAttemptAsync(method, dcId, OfflineRoles.Cdn, id, attempt,
+                                budget, cancellationToken, stop.Token).ConfigureAwait(false);
+                        }
                         MtSession session;
                         try
                         {

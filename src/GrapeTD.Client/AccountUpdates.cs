@@ -127,21 +127,17 @@ public sealed partial class RawAccountClient
         }
     }
 
-    private void ObserveResult(int dc, MtResult message)
+    private void ObserveResult(int dc, MtResult message) =>
+        ObserveRpcResult(dc, message.Method, message.Value, message.Late);
+
+    private void ObserveRpcResult(int dc, string method, object? value, bool late)
     {
-        ObserveAuthorization(dc, message.Value);
-        var updates = message.Value switch
-        {
-            UpdatesBase standalone => standalone,
-            PaymentsPaymentResult payment => payment.Updates,
-            MessagesInvitedUsers invited => invited.Updates,
-            MessagesChatInviteJoinResultOk joined => joined.Updates,
-            _ => null,
-        };
+        ObserveAuthorization(dc, value);
+        var updates = ExtractEmbeddedUpdates(value);
         // A non-late result was already observed by the dispatching call; only a late result, whose
         // caller has stopped waiting, needs this path.
-        if (updates is null && message.Late)
-            ObservePeers(message.Value);
+        if (updates is null && late)
+            ObservePeers(value);
         if (!IsAuthorizedOn(dc))
         {
             if (updates is not null && dc == HomeDcId)
@@ -153,8 +149,17 @@ public sealed partial class RawAccountClient
         if (updates is not null)
             Deliver(updates);
         else if (dc == HomeDcId)
-            ObserveAffectedGlobalPts(message.Method, message.Value);
+            ObserveAffectedGlobalPts(method, value);
     }
+
+    private static UpdatesBase? ExtractEmbeddedUpdates(object? value) => value switch
+    {
+        UpdatesBase standalone => standalone,
+        PaymentsPaymentResult payment => payment.Updates,
+        MessagesInvitedUsers invited => invited.Updates,
+        MessagesChatInviteJoinResultOk joined => joined.Updates,
+        _ => null,
+    };
 
     private void ObserveAffectedGlobalPts(string method, object? value)
     {

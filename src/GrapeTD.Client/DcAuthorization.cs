@@ -36,6 +36,8 @@ public sealed partial class RawAccountClient
 
     private void SetAuthorizedOn(int dc)
     {
+        if (_offlineRpc is not null)
+            EnsureOfflineDcKey(dc);
         lock (_authorizedGate)
             _authorizedDcs.Add(dc);
     }
@@ -69,6 +71,27 @@ public sealed partial class RawAccountClient
         {
             if (IsAuthorizedOn(targetDc))
                 return;
+            if (_offlineRpc is not null)
+            {
+                await _flood.WaitAsync(sourceDc, TimeSpan.Zero, budget, ct).ConfigureAwait(false);
+                var offlineExport = await InvokeOfflineTransferAsync(sourceDc,
+                    new AuthExportAuthorization { DcId = targetDc }, budget, ct).ConfigureAwait(false);
+                try
+                {
+                    await _flood.WaitAsync(targetDc, TimeSpan.Zero, budget, ct).ConfigureAwait(false);
+                    var offlineImported = await InvokeOfflineTransferAsync(targetDc,
+                        new AuthImportAuthorization { Id = offlineExport.Id, Bytes = offlineExport.Bytes },
+                        budget, ct).ConfigureAwait(false);
+                    if (offlineImported is not AuthAuthorization)
+                        throw new InvalidDataException("Telegram did not import the user authorization.");
+                    SetAuthorizedOn(targetDc);
+                }
+                finally
+                {
+                    CryptographicOperations.ZeroMemory(offlineExport.Bytes);
+                }
+                return;
+            }
             await _flood.WaitAsync(sourceDc, TimeSpan.Zero, budget, ct).ConfigureAwait(false);
             var source = await _sessions.GetAsync(sourceDc, ct).ConfigureAwait(false);
             var destination = await _sessions.GetAsync(targetDc, ct).ConfigureAwait(false);
